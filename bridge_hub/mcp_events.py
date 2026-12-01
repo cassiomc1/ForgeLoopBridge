@@ -249,7 +249,7 @@ def validate_event_and_arguments(
         clean["include_direct"] = arguments["include_direct"]
 
     if "priority" in arguments and arguments["priority"] is not None:
-        if arguments["priority"] not in {"NORMAL", "URGENT"}:
+        if not isinstance(arguments["priority"], str) or arguments["priority"] not in {"NORMAL", "URGENT"}:
             raise MCPEventsError(ERR_INVALID_PARAMS, "'priority' must be 'NORMAL' or 'URGENT'")
         clean["priority"] = arguments["priority"]
 
@@ -448,6 +448,11 @@ async def resolve_cursor_and_events(
     include_occurrence_cursor: bool = False,
 ) -> dict[str, Any]:
     """Core cursor resolution and event query engine shared by Poll, Push, and Webhook modes."""
+    if max_age_ms is not None and (
+        not isinstance(max_age_ms, int) or isinstance(max_age_ms, bool) or max_age_ms < 0
+    ):
+        raise MCPEventsError(ERR_INVALID_PARAMS, "maxAgeMs must be a non-negative integer")
+
     current_gen = await get_db_generation(db)
     cur = await db.execute("SELECT COALESCE(MAX(id), 0) AS max_id FROM messages WHERE deleted_at IS NULL")
     head_id = int((await cur.fetchone())["max_id"])
@@ -498,8 +503,6 @@ async def resolve_cursor_and_events(
     # 5. Bounding replay with maxAgeMs
     now = time.time()
     if max_age_ms is not None:
-        if not isinstance(max_age_ms, int) or max_age_ms < 0:
-            raise MCPEventsError(ERR_INVALID_PARAMS, "maxAgeMs must be a non-negative integer")
         floor_ts = now - (max_age_ms / 1000.0)
         cur_floor = await db.execute(
             "SELECT COALESCE(MAX(id), 0) AS floor_id FROM messages WHERE deleted_at IS NULL AND created_at < ?",
@@ -516,54 +519,56 @@ async def resolve_cursor_and_events(
     priority_filter = arguments.get("priority")
     order_id_filter = arguments.get("order_id")
 
-    rows = await db.execute_fetchall(
+    occurrences: list[dict[str, Any]] = []
+    has_more = False
+    watermark_id = effective_after
+
+    async with db.execute(
         """
         SELECT m.*, c.kind AS _conv_kind, c.participant_low_id AS _dm_low, c.participant_high_id AS _dm_high
         FROM messages m
         LEFT JOIN conversations c ON c.id = COALESCE(m.conversation_id, 'general')
         WHERE m.deleted_at IS NULL
-          AND m.id > ?
+          AND m.id > ? AND m.id <= ?
         ORDER BY m.id ASC
-        LIMIT ?
         """,
-        (effective_after, clamped_max * 4 + 1),
-    )
+        (effective_after, head_id),
+    ) as message_cursor:
+        while not has_more:
+            rows = await message_cursor.fetchmany(clamped_max * 4 + 1)
+            if not rows:
+                break
+            for row in rows:
+                row_id = int(row["id"])
+                matches, is_waking = _event_matches_row(
+                    event_name,
+                    row,
+                    recipient_participant_id=effective_pid,
+                    recipient_role=effective_role,
+                    subscribed_conv_ids=subscribed_convs,
+                    include_direct=include_direct,
+                    priority_filter=priority_filter,
+                    order_id_filter=order_id_filter,
+                )
+                if not matches:
+                    watermark_id = max(watermark_id, row_id)
+                    continue
+                if len(occurrences) >= clamped_max:
+                    has_more = True
+                    break
+                watermark_id = max(watermark_id, row_id)
+                occ_cursor = format_checkpoint(current_gen, watermark_id)
+                occurrences.append(
+                    format_event_occurrence(
+                        event_name,
+                        row,
+                        is_waking=is_waking,
+                        cursor=occ_cursor,
+                        include_cursor=include_occurrence_cursor,
+                    )
+                )
 
-    occurrences: list[dict[str, Any]] = []
-    has_more = False
-    watermark_id = effective_after
-
-    for row in rows:
-        row_id = int(row["id"])
-        matches, is_waking = _event_matches_row(
-            event_name,
-            row,
-            recipient_participant_id=effective_pid,
-            recipient_role=effective_role,
-            subscribed_conv_ids=subscribed_convs,
-            include_direct=include_direct,
-            priority_filter=priority_filter,
-            order_id_filter=order_id_filter,
-        )
-        if not matches:
-            watermark_id = max(watermark_id, row_id)
-            continue
-        if len(occurrences) >= clamped_max:
-            has_more = True
-            break
-        watermark_id = max(watermark_id, row_id)
-        occ_cursor = format_checkpoint(current_gen, watermark_id)
-        occurrences.append(
-            format_event_occurrence(
-                event_name,
-                row,
-                is_waking=is_waking,
-                cursor=occ_cursor,
-                include_cursor=include_occurrence_cursor,
-            )
-        )
-
-    if not has_more and not rows:
+    if not has_more:
         watermark_id = max(watermark_id, head_id)
 
     return {
@@ -589,7 +594,9 @@ async def handle_events_poll(
     cursor = params.get("cursor")
     max_age_ms = params.get("maxAgeMs")
     max_events = params.get("maxEvents", DEFAULT_MAX_EVENTS)
-    if max_events is not None and (not isinstance(max_events, int) or max_events < 1):
+    if max_events is not None and (
+        not isinstance(max_events, int) or isinstance(max_events, bool) or max_events < 1
+    ):
         raise MCPEventsError(ERR_INVALID_PARAMS, "maxEvents must be a positive integer")
 
     effective_pid, effective_role = await authorize_event_subscription(db, auth, arguments)
@@ -632,7 +639,9 @@ async def prepare_events_stream(
     cursor = params.get("cursor")
     max_age_ms = params.get("maxAgeMs")
     heartbeat_ms = params.get("heartbeatMs", DEFAULT_HEARTBEAT_MS)
-    if heartbeat_ms is not None and (not isinstance(heartbeat_ms, int) or heartbeat_ms <= 0):
+    if heartbeat_ms is not None and (
+        not isinstance(heartbeat_ms, int) or isinstance(heartbeat_ms, bool) or heartbeat_ms <= 0
+    ):
         raise MCPEventsError(ERR_INVALID_PARAMS, "heartbeatMs must be a positive integer")
     granted_heartbeat_ms = max(MIN_HEARTBEAT_MS, min(int(heartbeat_ms or DEFAULT_HEARTBEAT_MS), MAX_HEARTBEAT_MS))
 
@@ -717,12 +726,14 @@ async def stream_events_sse(
             )
             return
 
+    current_cursor = initial["cursor"]
+    has_more = initial["hasMore"]
     hb_seconds = granted_hb_ms / 1000.0
     while True:
         if request is not None and hasattr(request, "is_disconnected") and await request.is_disconnected():
             break
 
-        notified = await notifier.wait_for_message(hb_seconds, request=request)
+        notified = has_more or await notifier.wait_for_message(hb_seconds, request=request)
         if request is not None and hasattr(request, "is_disconnected") and await request.is_disconnected():
             break
 
@@ -809,6 +820,9 @@ async def stream_events_sse(
                     },
                 }
             )
+
+        current_cursor = batch["cursor"]
+        has_more = batch["hasMore"]
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
