@@ -1,3 +1,4 @@
+import asyncio
 import atexit
 import base64
 import hashlib
@@ -523,3 +524,149 @@ async def test_mcp_events_participant_removal_terminates_subscription(client):
         assert delivered[0]["error"]["code"] == ERR_FORBIDDEN
     finally:
         main._mcp_event_webhooks.set_transport(None)
+
+
+@pytest.mark.parametrize("max_events", [1, 2])
+@pytest.mark.parametrize("first_matches", [False, True])
+async def test_mcp_events_poll_scans_sparse_matches(client, max_events, first_matches):
+    async with main.connect_db() as db:
+        gen = await main.get_db_generation(db)
+        await db.executemany(
+            "INSERT INTO messages (role, content, created_at, message_type) VALUES (?, ?, ?, ?)",
+            [
+                ("master", f"Message {index}", time.time(),
+                 "ORDER" if index == 252 or (index == 0 and first_matches) else "GENERAL")
+                for index in range(254)
+            ],
+        )
+        expected = await db.execute_fetchall("SELECT id FROM messages WHERE message_type = 'ORDER' ORDER BY id")
+        head = await db.execute_fetchall("SELECT MAX(id) AS id FROM messages")
+        await db.commit()
+
+    expected_ids = [row["id"] for row in expected]
+    result = (await _mcp(
+        client,
+        "events/poll",
+        {"name": "bridge.order.pending", "cursor": f"{gen}:0", "maxEvents": max_events},
+        headers=HEADERS_AGENT,
+    )).json()["result"]
+    assert [event["data"]["messageId"] for event in result["events"]] == expected_ids[:max_events]
+    assert result["hasMore"] is (len(expected_ids) > max_events)
+
+    if result["hasMore"]:
+        result = (await _mcp(
+            client,
+            "events/poll",
+            {"name": "bridge.order.pending", "cursor": result["cursor"], "maxEvents": max_events},
+            headers=HEADERS_AGENT,
+        )).json()["result"]
+        assert [event["data"]["messageId"] for event in result["events"]] == expected_ids[max_events:]
+        assert result["hasMore"] is False
+    assert result["cursor"] == f"{gen}:{head[0]['id']}"
+
+
+async def test_mcp_events_webhook_replays_sparse_history(client):
+    delivered = []
+
+    async def fake_transport(url, body_obj, **kwargs):
+        if body_obj.get("type") == "verification":
+            return 200, "ok", json.dumps({"challenge": body_obj["challenge"]}).encode()
+        delivered.append(body_obj)
+        return 200, "ok", b"{}"
+
+    async with main.connect_db() as db:
+        gen = await main.get_db_generation(db)
+        await db.executemany(
+            "INSERT INTO messages (role, content, created_at, message_type) VALUES (?, ?, ?, ?)",
+            [("master", "Unrelated chat", time.time(), "GENERAL") for _ in range(120)],
+        )
+        cur = await db.execute(
+            "INSERT INTO messages (role, content, created_at, message_type) VALUES (?, ?, ?, ?)",
+            ("master", "Historical order", time.time(), "ORDER"),
+        )
+        order_id = cur.lastrowid
+        await db.commit()
+
+    secret, _ = _make_whsec()
+    main._mcp_event_webhooks.set_transport(fake_transport)
+    try:
+        subscription = await _mcp(
+            client,
+            "events/subscribe",
+            {
+                "name": "bridge.order.pending",
+                "cursor": f"{gen}:0",
+                "delivery": {"mode": "webhook", "url": "https://example.com/hook", "secret": secret},
+            },
+            headers=HEADERS_AGENT,
+        )
+        assert "result" in subscription.json()
+        await main._mcp_event_webhooks.dispatch_due()
+        assert [event["data"]["messageId"] for event in delivered] == [order_id]
+    finally:
+        main._mcp_event_webhooks.set_transport(None)
+
+
+async def test_mcp_events_push_drains_backlog_without_waiting(client, monkeypatch):
+    async def unexpected_wait(*args, **kwargs):
+        raise AssertionError("Existing backlog must be drained before waiting for new messages")
+
+    monkeypatch.setattr(main._notifier, "wait_for_message", unexpected_wait)
+    async with main.connect_db() as db:
+        gen = await main.get_db_generation(db)
+        await db.executemany(
+            "INSERT INTO messages (role, content, created_at, message_type) VALUES (?, ?, ?, ?)",
+            [("master", f"Order {index}", time.time(), "ORDER") for index in range(55)],
+        )
+        await db.commit()
+
+    response = await client.post(
+        "/mcp",
+        headers={**HEADERS_AGENT, "X-MCP-Test-Max-Events": "55"},
+        json={
+            "jsonrpc": "2.0", "id": 42, "method": "events/stream",
+            "params": {"name": "bridge.order.pending", "cursor": f"{gen}:0"},
+        },
+    )
+    frames = [json.loads(line[5:]) for line in response.text.splitlines() if line.startswith("data:")]
+    events = [frame for frame in frames if frame.get("method") == "notifications/events/event"]
+    assert len(events) == 55
+    assert len({event["params"]["eventId"] for event in events}) == 55
+    assert frames[-1]["result"]["resultType"] == "complete"
+
+
+@pytest.mark.parametrize("method", ["events/poll", "events/stream"])
+@pytest.mark.parametrize("cursor", [None, "stale:0", "0"])
+@pytest.mark.parametrize("max_age", [-1, "1000", True, []])
+async def test_mcp_events_rejects_invalid_max_age_before_cursor_reset(client, method, cursor, max_age):
+    async with asyncio.timeout(2):
+        response = await _mcp(
+            client,
+            method,
+            {"name": "bridge.message.created", "cursor": cursor, "maxAgeMs": max_age},
+            headers=HEADERS_AGENT,
+        )
+    assert response.json()["error"]["code"] == ERR_INVALID_PARAMS
+
+
+@pytest.mark.parametrize("priority", [[], {}])
+async def test_mcp_events_rejects_non_string_priority(client, priority):
+    response = await _mcp(
+        client,
+        "events/poll",
+        {"name": "bridge.message.created", "arguments": {"priority": priority}},
+        headers=HEADERS_AGENT,
+    )
+    assert response.json()["error"]["code"] == ERR_INVALID_PARAMS
+
+
+@pytest.mark.parametrize("method,field", [("events/poll", "maxEvents"), ("events/stream", "heartbeatMs")])
+async def test_mcp_events_rejects_boolean_integer_parameters(client, method, field):
+    async with asyncio.timeout(2):
+        response = await _mcp(
+            client,
+            method,
+            {"name": "bridge.message.created", field: True},
+            headers=HEADERS_AGENT,
+        )
+    assert response.json()["error"]["code"] == ERR_INVALID_PARAMS

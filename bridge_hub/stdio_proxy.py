@@ -17,7 +17,7 @@ from typing import Any
 
 _stdout_lock = threading.Lock()
 _active_streams_lock = threading.Lock()
-_active_streams: dict[Any, Any] = {}
+_active_streams: dict[Any, dict[str, Any]] = {}
 
 
 def _write_stdout(line: str) -> None:
@@ -31,6 +31,7 @@ def _run_stream_request(
     headers: dict[str, str],
     payload: dict[str, Any],
     req_id: Any,
+    stream: dict[str, Any],
 ) -> None:
     stream_headers = dict(headers)
     stream_headers["Accept"] = "text/event-stream, application/json"
@@ -44,46 +45,55 @@ def _run_stream_request(
         headers=stream_headers,
         method="POST",
     )
+    resp = None
     try:
+        with _active_streams_lock:
+            if _active_streams.get(req_id) is not stream:
+                return
         resp = urllib.request.urlopen(req, timeout=300)
         with _active_streams_lock:
-            _active_streams[req_id] = resp
+            if _active_streams.get(req_id) is not stream:
+                return
+            stream["response"] = resp
         ctype = (resp.headers.get("Content-Type") or "").lower()
         if "text/event-stream" in ctype:
             for raw_line in resp:
-                with _active_streams_lock:
-                    if req_id not in _active_streams:
-                        break
                 line = raw_line.decode("utf-8", errors="replace").strip()
-                if line.startswith("data:"):
-                    data_str = line[5:].strip()
-                    if data_str:
-                        _write_stdout(data_str)
+                with _active_streams_lock:
+                    if _active_streams.get(req_id) is not stream:
+                        break
+                    if line.startswith("data:"):
+                        data_str = line[5:].strip()
+                        if data_str:
+                            _write_stdout(data_str)
         else:
             body = resp.read().decode("utf-8").strip()
-            if body:
-                _write_stdout(body)
+            with _active_streams_lock:
+                if _active_streams.get(req_id) is stream and body:
+                    _write_stdout(body)
     except urllib.error.HTTPError as exc:
+        resp = exc
         err_body = exc.read().decode("utf-8", errors="replace")
-        if req_id is not None:
-            err = {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "error": {"code": -32000, "message": f"HTTP {exc.code}: {err_body}"},
-            }
-            _write_stdout(json.dumps(err))
+        with _active_streams_lock:
+            if _active_streams.get(req_id) is stream and req_id is not None:
+                err = {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32000, "message": f"HTTP {exc.code}: {err_body}"},
+                }
+                _write_stdout(json.dumps(err))
     except Exception as exc:
         with _active_streams_lock:
-            was_cancelled = req_id not in _active_streams
-        if not was_cancelled and req_id is not None:
-            err = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": str(exc)}}
-            _write_stdout(json.dumps(err))
+            if _active_streams.get(req_id) is stream and req_id is not None:
+                err = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": str(exc)}}
+                _write_stdout(json.dumps(err))
     finally:
         with _active_streams_lock:
-            resp_obj = _active_streams.pop(req_id, None)
-        if resp_obj is not None:
+            if _active_streams.get(req_id) is stream:
+                _active_streams.pop(req_id)
+        if resp is not None:
             try:
-                resp_obj.close()
+                resp.close()
             except Exception:
                 pass
 
@@ -142,7 +152,8 @@ def main(argv: list[str] | None = None) -> int:
             if method == "notifications/cancelled":
                 target_id = params.get("requestId")
                 with _active_streams_lock:
-                    resp_obj = _active_streams.pop(target_id, None)
+                    stream = _active_streams.pop(target_id, None)
+                    resp_obj = stream["response"] if stream is not None else None
                 if resp_obj is not None:
                     try:
                         resp_obj.close()
@@ -152,9 +163,13 @@ def main(argv: list[str] | None = None) -> int:
 
             if method == "events/stream":
                 req_id = payload.get("id")
+                # Register a distinct pending stream so cancellation cannot be lost.
+                stream = {"response": None}
+                with _active_streams_lock:
+                    _active_streams[req_id] = stream
                 t = threading.Thread(
                     target=_run_stream_request,
-                    args=(mcp_url, headers, payload, req_id),
+                    args=(mcp_url, headers, payload, req_id, stream),
                     daemon=True,
                 )
                 t.start()
@@ -173,7 +188,7 @@ def main(argv: list[str] | None = None) -> int:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=65) as resp:
+            with urllib.request.urlopen(req, timeout=130) as resp:
                 body = resp.read().decode("utf-8").strip()
                 if body:
                     _write_stdout(body)
