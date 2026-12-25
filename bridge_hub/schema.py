@@ -20,14 +20,18 @@ MESSAGE_ADDITIVE_COLUMNS: dict[str, str] = {
 }
 
 
+_MAX_FTS_TOKENS = 32
+
+
 def sanitize_fts_query(raw: str) -> str:
     """Convert arbitrary user input into safe FTS5 literal phrase tokens.
 
-    Punctuation, hyphens, colons, and FTS boolean keywords are escaped by quoting
-    each whitespace-delimited token so malformed queries never raise SQLite errors.
+    Punctuation, hyphens, colons, control characters (including NUL bytes), and
+    FTS boolean keywords are neutralized so malformed queries never raise SQLite errors.
     """
+    cleaned_raw = "".join(" " if (ord(ch) < 32 or ord(ch) == 127) else ch for ch in raw)
     tokens: list[str] = []
-    for part in raw.strip().split():
+    for part in cleaned_raw.strip().split():
         cleaned = part.strip()
         if not cleaned:
             continue
@@ -35,6 +39,8 @@ def sanitize_fts_query(raw: str) -> str:
         if not escaped.replace('"', ""):
             continue
         tokens.append(f'"{escaped}"')
+        if len(tokens) >= _MAX_FTS_TOKENS:
+            break
     return " ".join(tokens)
 
 
@@ -125,11 +131,14 @@ async def get_db_generation(db: Any) -> str:
     row = await cur.fetchone()
     if row is not None and row["value"]:
         return str(row["value"])
+    was_in_tx = bool(getattr(db, "in_transaction", False))
     generation = secrets.token_hex(16)
     await db.execute(
         "INSERT OR IGNORE INTO bridge_meta (key, value) VALUES ('db_generation', ?)",
         (generation,),
     )
+    if not was_in_tx:
+        await db.commit()
     cur = await db.execute("SELECT value FROM bridge_meta WHERE key = 'db_generation'")
     row = await cur.fetchone()
     return str(row["value"]) if row else generation
@@ -280,6 +289,12 @@ async def init_hub_schema(db: Any) -> str:
     )
     await db.execute(
         "CREATE INDEX IF NOT EXISTS idx_file_transfers_created_at ON file_transfers(created_at DESC)"
+    )
+    await db.execute(
+        "CREATE INDEX IF NOT EXISTS idx_file_transfers_expires_status ON file_transfers(expires_at, status)"
+    )
+    await db.execute(
+        "CREATE INDEX IF NOT EXISTS idx_file_transfers_conv_created ON file_transfers(conversation_id, created_at DESC)"
     )
 
     await db.execute(

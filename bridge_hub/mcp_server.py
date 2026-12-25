@@ -350,6 +350,25 @@ def _jsonrpc_error(req_id: Any, code: int, message: str, data: Any = None) -> di
     return {"jsonrpc": "2.0", "id": req_id, "error": err}
 
 
+_MAX_MCP_BATCH_SIZE = 50
+
+
+def _require_optional_str(args: dict[str, Any], key: str) -> str | None:
+    val = args.get(key)
+    if val is None:
+        return None
+    if not isinstance(val, str):
+        raise ValueError(f"'{key}' must be a string")
+    return val
+
+
+def _require_str(args: dict[str, Any], key: str) -> str:
+    val = args.get(key)
+    if not isinstance(val, str) or not val.strip():
+        raise ValueError(f"'{key}' must be a non-empty string")
+    return val
+
+
 async def _dispatch_tool(
     name: str,
     args: dict[str, Any],
@@ -357,12 +376,15 @@ async def _dispatch_tool(
     services: MCPServices,
 ) -> dict[str, Any]:
     if name == "get_context":
-        return await services.get_context(auth, args.get("participant_id"))
+        return await services.get_context(auth, _require_optional_str(args, "participant_id"))
     if name == "register_participant":
         return await services.register_participant(auth, args)
     if name == "rename_participant":
-        return await services.rename_participant(auth, args["participant_id"], args["name"])
+        return await services.rename_participant(auth, _require_str(args, "participant_id"), _require_str(args, "name"))
     if name == "get_updates":
+        cids = args.get("conversation_ids")
+        if cids is not None and (not isinstance(cids, list) or not all(isinstance(x, str) for x in cids)):
+            raise ValueError("'conversation_ids' must be an array of strings")
         return await services.get_updates(auth, args)
     if name == "read_messages":
         return {"messages": await services.read_messages(auth, args)}
@@ -377,25 +399,31 @@ async def _dispatch_tool(
     if name == "create_channel":
         return await services.create_channel(auth, args)
     if name == "set_channel_archived":
+        _require_str(args, "conversation_id")
         return await services.set_channel_archived(auth, args)
     if name == "get_pack_command":
-        return services.get_pack_command(args.get("folder") or "<folder>")
+        folder = _require_optional_str(args, "folder")
+        return services.get_pack_command(folder or "<folder>")
     if name == "prepare_transfer":
         return await services.prepare_transfer(auth, args)
     if name == "complete_transfer":
+        _require_str(args, "transfer_id")
         return await services.complete_transfer(auth, args)
     if name == "fetch_transfer":
+        _require_str(args, "transfer_id")
         return await services.fetch_transfer(auth, args)
     if name == "read_transfer":
-        return await services.read_transfer(auth, args["transfer_id"])
+        return await services.read_transfer(auth, _require_str(args, "transfer_id"))
     if name == "create_signal":
         return await services.create_signal(auth, args)
     if name == "revoke_signal":
+        _require_optional_str(args, "signal_id")
+        _require_optional_str(args, "participant_id")
         return await services.revoke_signal(auth, args)
     if name == "list_wakes":
-        return {"wakes": await services.list_wakes(auth, args.get("participant_id"))}
+        return {"wakes": await services.list_wakes(auth, _require_optional_str(args, "participant_id"))}
     if name == "revoke_wake":
-        return await services.revoke_wake(auth, args["wake_id"])
+        return await services.revoke_wake(auth, _require_str(args, "wake_id"))
     if name == "record_improvement":
         return await services.record_improvement(auth, args)
     raise HubServiceError("E_MCP_UNKNOWN_TOOL", f"Unknown tool '{name}'", status_code=404)
@@ -415,6 +443,12 @@ async def handle_mcp_message(
     if isinstance(payload, list):
         if not payload:
             return _jsonrpc_error(None, -32600, "Invalid empty batch")
+        if len(payload) > _MAX_MCP_BATCH_SIZE:
+            return _jsonrpc_error(
+                None,
+                -32600,
+                f"JSON-RPC batch size exceeds maximum ({_MAX_MCP_BATCH_SIZE})",
+            )
         responses = []
         for item in payload:
             res = await _handle_single(item, auth=auth, services=services, base_url=base_url)
@@ -436,11 +470,25 @@ async def _handle_single(
 
     req_id = msg.get("id")
     is_notification = "id" not in msg
+    if not is_notification and req_id is not None and (
+        isinstance(req_id, bool) or not isinstance(req_id, (str, int, float))
+    ):
+        return _jsonrpc_error(None, -32600, "Invalid JSON-RPC request id")
+
     method = msg["method"]
-    params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+    raw_params = msg.get("params")
+    if raw_params is None:
+        params: dict[str, Any] = {}
+    elif isinstance(raw_params, dict):
+        params = raw_params
+    else:
+        return None if is_notification else _jsonrpc_error(req_id, -32602, "params must be a JSON object")
 
     if method == "notifications/initialized" or method.startswith("notifications/"):
         return None if is_notification else _jsonrpc_result(req_id, {})
+
+    def _finish(response: dict[str, Any]) -> dict[str, Any] | None:
+        return None if is_notification else response
 
     server_capabilities = {
         "tools": {"listChanged": False},
@@ -470,14 +518,16 @@ async def _handle_single(
             if isinstance(requested, str) and requested in SUPPORTED_PROTOCOL_VERSIONS
             else "2025-03-26"
         )
-        return _jsonrpc_result(
-            req_id,
-            {
-                "protocolVersion": negotiated,
-                "capabilities": server_capabilities,
-                "serverInfo": server_info,
-                "instructions": server_instructions,
-            },
+        return _finish(
+            _jsonrpc_result(
+                req_id,
+                {
+                    "protocolVersion": negotiated,
+                    "capabilities": server_capabilities,
+                    "serverInfo": server_info,
+                    "instructions": server_instructions,
+                },
+            )
         )
 
     if method == "server/discover":
@@ -487,24 +537,28 @@ async def _handle_single(
             if isinstance(requested, str) and requested in SUPPORTED_PROTOCOL_VERSIONS
             else SUPPORTED_PROTOCOL_VERSIONS[0]
         )
-        return _jsonrpc_result(
-            req_id,
-            {
-                "resultType": "complete",
-                "protocolVersion": negotiated,
-                "capabilities": server_capabilities,
-                "serverInfo": server_info,
-                "instructions": server_instructions,
-            },
+        return _finish(
+            _jsonrpc_result(
+                req_id,
+                {
+                    "resultType": "complete",
+                    "protocolVersion": negotiated,
+                    "capabilities": server_capabilities,
+                    "serverInfo": server_info,
+                    "instructions": server_instructions,
+                },
+            )
         )
 
     if method == "events/list":
-        return _jsonrpc_result(
-            req_id,
-            {
-                "resultType": "complete",
-                "events": EVENTS_CATALOG,
-            },
+        return _finish(
+            _jsonrpc_result(
+                req_id,
+                {
+                    "resultType": "complete",
+                    "events": EVENTS_CATALOG,
+                },
+            )
         )
 
     if method in {"events/poll", "events/subscribe", "events/unsubscribe"}:
@@ -515,95 +569,109 @@ async def _handle_single(
         }
         handler = handler_map[method]
         if handler is None:
-            return _jsonrpc_error(req_id, -32601, f"Method '{method}' not available")
+            return _finish(_jsonrpc_error(req_id, -32601, f"Method '{method}' not available"))
         try:
             res_data = await handler(auth, params)
-            return _jsonrpc_result(req_id, res_data)
+            return _finish(_jsonrpc_result(req_id, res_data))
         except MCPEventsError as exc:
-            return _jsonrpc_error(req_id, exc.code, exc.message, exc.data)
+            return _finish(_jsonrpc_error(req_id, exc.code, exc.message, exc.data))
         except HubServiceError as exc:
-            return _jsonrpc_error(req_id, -32602, exc.message, {"code": exc.code})
+            return _finish(_jsonrpc_error(req_id, -32602, exc.message, {"code": exc.code}))
+        except Exception as exc:
+            return _finish(_jsonrpc_error(req_id, -32603, f"Internal error: {type(exc).__name__}"))
 
     if method == "ping":
-        return None if is_notification else _jsonrpc_result(req_id, {})
+        return _finish(_jsonrpc_result(req_id, {}))
 
     if method == "tools/list":
-        return _jsonrpc_result(req_id, {"tools": TOOLS_CATALOG})
+        return _finish(_jsonrpc_result(req_id, {"tools": TOOLS_CATALOG}))
 
     if method == "tools/call":
         tool_name = params.get("name")
         if not isinstance(tool_name, str) or not tool_name:
-            return _jsonrpc_error(req_id, -32602, "tools/call requires a string 'name'")
+            return _finish(_jsonrpc_error(req_id, -32602, "tools/call requires a string 'name'"))
         arguments = params.get("arguments")
         if arguments is None:
             arguments = {}
         if not isinstance(arguments, dict):
-            return _jsonrpc_error(req_id, -32602, "tools/call 'arguments' must be an object")
+            return _finish(_jsonrpc_error(req_id, -32602, "tools/call 'arguments' must be an object"))
 
         try:
             data = await _dispatch_tool(tool_name, arguments, auth, services)
             serialized = json.dumps(data, ensure_ascii=False, default=str)
-            return _jsonrpc_result(
-                req_id,
-                {
-                    "content": [{"type": "text", "text": serialized}],
-                    "structuredContent": data,
-                    "isError": False,
-                },
+            return _finish(
+                _jsonrpc_result(
+                    req_id,
+                    {
+                        "content": [{"type": "text", "text": serialized}],
+                        "structuredContent": data,
+                        "isError": False,
+                    },
+                )
             )
         except (BridgeProtocolError, HubServiceError) as exc:
             err_payload = {"error": {"code": exc.code, "message": exc.message}}
-            return _jsonrpc_result(
-                req_id,
-                {
-                    "content": [{"type": "text", "text": json.dumps(err_payload)}],
-                    "structuredContent": err_payload,
-                    "isError": True,
-                },
+            return _finish(
+                _jsonrpc_result(
+                    req_id,
+                    {
+                        "content": [{"type": "text", "text": json.dumps(err_payload)}],
+                        "structuredContent": err_payload,
+                        "isError": True,
+                    },
+                )
             )
         except HTTPException as exc:
             err_payload = {"error": {"code": f"HTTP_{exc.status_code}", "message": str(exc.detail)}}
-            return _jsonrpc_result(
-                req_id,
-                {
-                    "content": [{"type": "text", "text": json.dumps(err_payload)}],
-                    "structuredContent": err_payload,
-                    "isError": True,
-                },
+            return _finish(
+                _jsonrpc_result(
+                    req_id,
+                    {
+                        "content": [{"type": "text", "text": json.dumps(err_payload)}],
+                        "structuredContent": err_payload,
+                        "isError": True,
+                    },
+                )
             )
         except (ValidationError, KeyError, ValueError, TypeError) as exc:
             err_payload = {"error": {"code": "E_MCP_INVALID_ARGS", "message": str(exc)}}
-            return _jsonrpc_result(
-                req_id,
-                {
-                    "content": [{"type": "text", "text": json.dumps(err_payload)}],
-                    "structuredContent": err_payload,
-                    "isError": True,
-                },
+            return _finish(
+                _jsonrpc_result(
+                    req_id,
+                    {
+                        "content": [{"type": "text", "text": json.dumps(err_payload)}],
+                        "structuredContent": err_payload,
+                        "isError": True,
+                    },
+                )
             )
+        except Exception as exc:
+            return _finish(_jsonrpc_error(req_id, -32603, f"Internal error: {type(exc).__name__}"))
 
     if method == "resources/list":
-        return _jsonrpc_result(
-            req_id,
-            {
-                "resources": [
-                    {
-                        "uri": "bridge://instructions",
-                        "name": "ForgeLoopBridge Instructions",
-                        "mimeType": "text/markdown",
-                    },
-                    {
-                        "uri": "bridge://prompts/master",
-                        "name": "Universal Master Prompt",
-                        "mimeType": "text/markdown",
-                    },
-                    {
-                        "uri": "bridge://prompts/agent",
-                        "name": "Universal Agent Prompt",
-                        "mimeType": "text/markdown",
-                    },
-                ]
-            },
+        return _finish(
+            _jsonrpc_result(
+                req_id,
+                {
+                    "resources": [
+                        {
+                            "uri": "bridge://instructions",
+                            "name": "ForgeLoopBridge Instructions",
+                            "mimeType": "text/markdown",
+                        },
+                        {
+                            "uri": "bridge://prompts/master",
+                            "name": "Universal Master Prompt",
+                            "mimeType": "text/markdown",
+                        },
+                        {
+                            "uri": "bridge://prompts/agent",
+                            "name": "Universal Agent Prompt",
+                            "mimeType": "text/markdown",
+                        },
+                    ]
+                },
+            )
         )
 
     if method == "resources/read":
@@ -615,27 +683,31 @@ async def _handle_single(
         elif uri == "bridge://prompts/agent":
             text = services.get_prompt_text("agent")
         else:
-            return _jsonrpc_error(req_id, -32602, f"Unknown resource URI: {uri}")
-        return _jsonrpc_result(
-            req_id,
-            {"contents": [{"uri": uri, "mimeType": "text/markdown", "text": text}]},
+            return _finish(_jsonrpc_error(req_id, -32602, f"Unknown resource URI: {uri}"))
+        return _finish(
+            _jsonrpc_result(
+                req_id,
+                {"contents": [{"uri": uri, "mimeType": "text/markdown", "text": text}]},
+            )
         )
 
     if method == "prompts/list":
-        return _jsonrpc_result(
-            req_id,
-            {
-                "prompts": [
-                    {
-                        "name": "master_orchestrator",
-                        "description": "System prompt for running Master (Architect/Orchestrator).",
-                    },
-                    {
-                        "name": "agent_executor",
-                        "description": "System prompt for running Agent (Executor).",
-                    },
-                ]
-            },
+        return _finish(
+            _jsonrpc_result(
+                req_id,
+                {
+                    "prompts": [
+                        {
+                            "name": "master_orchestrator",
+                            "description": "System prompt for running Master (Architect/Orchestrator).",
+                        },
+                        {
+                            "name": "agent_executor",
+                            "description": "System prompt for running Agent (Executor).",
+                        },
+                    ]
+                },
+            )
         )
 
     if method == "prompts/get":
@@ -645,15 +717,15 @@ async def _handle_single(
         elif pname == "agent_executor":
             text = services.get_prompt_text("agent")
         else:
-            return _jsonrpc_error(req_id, -32602, f"Unknown prompt: {pname}")
-        return _jsonrpc_result(
-            req_id,
-            {
-                "description": pname,
-                "messages": [{"role": "user", "content": {"type": "text", "text": text}}],
-            },
+            return _finish(_jsonrpc_error(req_id, -32602, f"Unknown prompt: {pname}"))
+        return _finish(
+            _jsonrpc_result(
+                req_id,
+                {
+                    "description": pname,
+                    "messages": [{"role": "user", "content": {"type": "text", "text": text}}],
+                },
+            )
         )
 
-    if is_notification:
-        return None
-    return _jsonrpc_error(req_id, -32601, f"Method '{method}' not found")
+    return _finish(_jsonrpc_error(req_id, -32601, f"Method '{method}' not found"))

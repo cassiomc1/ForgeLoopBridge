@@ -18,13 +18,14 @@ from typing import Any
 DEFAULT_IMPROVEMENTS_DIR = "improvements"
 
 
-def get_improvements_dir(custom_dir: Path | str | None = None) -> Path:
+def get_improvements_dir(custom_dir: Path | str | None = None, *, create: bool = True) -> Path:
     """Resolve the directory where self-improvement markdown files are stored."""
     if custom_dir:
         path = Path(custom_dir)
     else:
         path = Path(os.getenv("IMPROVEMENTS_DIR", DEFAULT_IMPROVEMENTS_DIR))
-    path.mkdir(parents=True, exist_ok=True)
+    if create:
+        path.mkdir(parents=True, exist_ok=True)
     return path
 
 
@@ -68,7 +69,7 @@ def generate_improvement_filename(task_name: str | None, timestamp: datetime | N
 
 
 
-def _format_list_or_str(items: list[str] | str | None, default_msg: str) -> str:
+def _format_list_or_str(items: list[Any] | str | None, default_msg: str) -> str:
     """Helper to format bullet lists or string sections."""
     if not items:
         return f"- {default_msg}"
@@ -77,10 +78,24 @@ def _format_list_or_str(items: list[str] | str | None, default_msg: str) -> str:
         if not cleaned:
             return f"- {default_msg}"
         return cleaned
-    cleaned_list = [item.strip() for item in items if item and item.strip()]
+    cleaned_list = [str(item).strip() for item in items if item is not None and str(item).strip()]
     if not cleaned_list:
         return f"- {default_msg}"
     return "\n".join(f"- {item}" for item in cleaned_list)
+
+
+def _is_placeholder_or_rule(text: str) -> bool:
+    stripped = text.strip()
+    if not stripped:
+        return True
+    if re.fullmatch(r"[-=*_\s]{3,}", stripped) and any(ch in "-=*_" for ch in stripped):
+        return True
+    lowered = stripped.lower()
+    if lowered in {"none", "none.", "n/a", "n/a."} or (
+        lowered.startswith("<none") and lowered.endswith(">")
+    ):
+        return True
+    return False
 
 
 def extract_improvement_sections(raw_markdown: str) -> dict[str, list[str]]:
@@ -101,11 +116,14 @@ def extract_improvement_sections(raw_markdown: str) -> dict[str, list[str]]:
         if not stripped:
             continue
 
+        if _is_placeholder_or_rule(stripped):
+            continue
+
         bullet_match = re.match(r"^(?:[-*+]|\d+[.)])\s+(.+)$", stripped)
         if bullet_match:
             if current_section:
                 item = bullet_match.group(1).strip()
-                if item:
+                if item and not _is_placeholder_or_rule(item):
                     result[current_section].append(item)
             continue
 
@@ -128,13 +146,6 @@ def extract_improvement_sections(raw_markdown: str) -> dict[str, list[str]]:
             continue
 
         if current_section:
-            if re.fullmatch(r"[-=*]{3,}", stripped):
-                continue
-            lowered = stripped.lower()
-            if lowered in {"none", "none.", "n/a", "n/a."} or (
-                lowered.startswith("<none") and lowered.endswith(">")
-            ):
-                continue
             result[current_section].append(stripped)
 
     return result
@@ -164,7 +175,12 @@ def create_improvement_record(
     if record_id is not None:
         if isinstance(record_id, bool) or not isinstance(record_id, int) or record_id < 1:
             raise ValueError("record_id must be a positive integer")
-        filename = f"{filename[:-3]}-message-{record_id}.md"
+        suffix = f"-message-{record_id}.md"
+        stem = filename[:-3]
+        max_stem = 128 - len(suffix)
+        if max_stem < 4:
+            raise ValueError("record_id produces filename exceeding 128 characters")
+        filename = f"{stem[:max_stem]}{suffix}"
 
     # Extract sections from raw_content if explicit lists were omitted
     if raw_content and (not improvements or not issues or not action_items):
@@ -218,20 +234,29 @@ def create_improvement_record(
 """
 
     base_dir = os.path.realpath(str(directory))
-    for _ in range(32):
-        dest_path = os.path.realpath(os.path.join(base_dir, filename))
-        # Normalize and check containment before accessing the destination.
-        if not dest_path.startswith(base_dir + os.path.sep):
-            raise ValueError("Invalid target path outside improvements directory")
-        try:
-            with open(dest_path, "x", encoding="utf-8") as f:
-                f.write(content)
-            return Path(dest_path)
-        except FileExistsError:
-            if record_id is not None:
+    tmp_path = os.path.join(base_dir, f".tmp-{secrets.token_hex(12)}.md")
+    try:
+        with open(tmp_path, "x", encoding="utf-8") as f:
+            f.write(content)
+            f.flush()
+        for _ in range(32):
+            dest_path = os.path.realpath(os.path.join(base_dir, filename))
+            # Normalize and check containment before accessing the destination.
+            if os.path.commonpath([base_dir, dest_path]) != base_dir or dest_path == base_dir:
+                raise ValueError("Invalid target path outside improvements directory")
+            try:
+                os.link(tmp_path, dest_path)
                 return Path(dest_path)
-            filename = f"{generate_improvement_filename(task_name, now)[:-3]}-{secrets.token_hex(6)}.md"
-    raise RuntimeError("Could not allocate unique improvement filename")
+            except FileExistsError:
+                if record_id is not None:
+                    return Path(dest_path)
+                filename = f"{generate_improvement_filename(task_name, now)[:-3]}-{secrets.token_hex(6)}.md"
+        raise RuntimeError("Could not allocate unique improvement filename")
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
 
 
 def list_improvement_records(
@@ -239,7 +264,9 @@ def list_improvement_records(
     limit: int = 50,
 ) -> list[dict[str, Any]]:
     """List recorded improvement markdown files sorted by newest first."""
-    directory = get_improvements_dir(target_dir)
+    directory = get_improvements_dir(target_dir, create=False)
+    if not directory.is_dir():
+        return []
     records: list[dict[str, Any]] = []
 
     file_entries: list[tuple[Path, os.stat_result]] = []
@@ -289,7 +316,10 @@ def read_improvement_record(
     if safe_name != filename:
         raise FileNotFoundError(f"Improvement record not found: {filename}")
 
-    directory = get_improvements_dir(target_dir).resolve()
+    directory = get_improvements_dir(target_dir, create=False)
+    if not directory.is_dir():
+        raise FileNotFoundError(f"Improvement record not found: {filename}")
+    directory = directory.resolve()
     real_dir = os.path.realpath(directory)
 
     # Search directory entries so we only read pre-existing files without constructing arbitrary paths

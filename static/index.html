@@ -973,7 +973,9 @@
     const emptyState = document.getElementById('empty-state');
     let token = sessionStorage.getItem('flb_token') || '';
     let myRole = sessionStorage.getItem('flb_role') || '';
+    let myParticipantId = sessionStorage.getItem('flb_participant_id') || '';
     let sessionVersion = 0;
+    let boardVersion = 0;
     let lastId = 0;
     // Only complete REST pages advance the polling cursor. SSE events and
     // POST responses can arrive ahead of messages not yet loaded.
@@ -1046,8 +1048,21 @@
       });
     }
 
+    if (typeof DOMPurify !== 'undefined' && typeof DOMPurify.addHook === 'function') {
+      DOMPurify.addHook('afterSanitizeAttributes', (node) => {
+        if (node.tagName === 'A' && node.hasAttribute('href')) {
+          node.setAttribute('target', '_blank');
+          node.setAttribute('rel', 'noopener noreferrer');
+        }
+      });
+    }
+
     function renderMarkdown(content) {
-      return DOMPurify.sanitize(marked.parse(content), { USE_PROFILES: { html: true } });
+      return DOMPurify.sanitize(marked.parse(content), {
+        USE_PROFILES: { html: true },
+        FORBID_TAGS: ['style', 'form', 'input', 'button', 'textarea', 'select', 'option'],
+        FORBID_ATTR: ['style'],
+      });
     }
 
     function nearBottom() {
@@ -1374,6 +1389,7 @@
     async function loadOlder() {
       if (!oldestId) return;
       const version = sessionVersion;
+      const bVersion = typeof boardVersion !== 'undefined' ? boardVersion : 0;
 
       const loadOlderBtn = document.getElementById('load-older');
       loadOlderBtn.disabled = true;
@@ -1382,13 +1398,18 @@
           before_id: String(oldestId),
           limit: '200',
         });
+        const activeConv = typeof currentConversationId !== 'undefined' ? currentConversationId : '';
+        if (activeConv) {
+          params.set('conversation_id', activeConv);
+        }
 
         const res = await fetch('/api/messages?' + params.toString(), { headers: authHeaders() });
-        if (version !== sessionVersion || !token || !myRole) return;
+        if (version !== sessionVersion || (typeof boardVersion !== 'undefined' && bVersion !== boardVersion) || !token || !myRole) return;
+        if (res.status === 401 || res.status === 403) { lock(); return; }
         if (!res.ok) return;
 
         const messages = await res.json();
-        if (version !== sessionVersion || !token || !myRole) return;
+        if (version !== sessionVersion || (typeof boardVersion !== 'undefined' && bVersion !== boardVersion) || !token || !myRole) return;
         prependMessagesPreservingScroll(messages);
         applyFilters();
 
@@ -1408,9 +1429,11 @@
         return;
       }
       const version = sessionVersion;
+      const bVersion = typeof boardVersion !== 'undefined' ? boardVersion : 0;
+      const requestLatest = initial || lastId === 0;
       try {
         const params = new URLSearchParams();
-        if (initial) {
+        if (requestLatest) {
           params.set('latest', 'true');
         } else if (lastId > 0) {
           params.set('after_id', lastId);
@@ -1421,7 +1444,7 @@
         }
 
         const res = await fetch('/api/messages?' + params.toString(), { headers: authHeaders() });
-        if (version !== sessionVersion || !token || !myRole) return;
+        if (version !== sessionVersion || (typeof boardVersion !== 'undefined' && bVersion !== boardVersion) || !token || !myRole) return;
         if (res.status === 401 || res.status === 403) { lock(); return; }
         if (!res.ok) return;
         const genHeader = res.headers && typeof res.headers.get === 'function' ? res.headers.get('X-Bridge-Generation') : null;
@@ -1434,14 +1457,14 @@
           currentDbGeneration = genHeader;
         }
         const messages = await res.json();
-        if (version !== sessionVersion || !token || !myRole) return;
+        if (version !== sessionVersion || (typeof boardVersion !== 'undefined' && bVersion !== boardVersion) || !token || !myRole) return;
         messages.forEach(appendMessage);
         if (messages.length > 0) {
           lastId = Math.max(lastId, ...messages.map(m => m.id));
         }
 
         const loadOlderBtn = document.getElementById('load-older');
-        if (initial && messages.length >= 200) {
+        if (requestLatest && messages.length >= 200) {
           loadOlderBtn.hidden = false;
         }
 
@@ -1500,7 +1523,10 @@
             console.warn('Malformed SSE event', e);
             return;
           }
-          appendMessage(msg);
+          const activeConv = typeof currentConversationId !== 'undefined' ? currentConversationId : '';
+          if (!activeConv || (msg.conversation_id || 'general') === activeConv) {
+            appendMessage(msg);
+          }
           refreshStatus();
         };
         eventSource.onerror = () => {
@@ -1715,10 +1741,12 @@
 
     function lock() {
       sessionVersion++;
+      boardVersion++;
       streamStarting = false;
       sessionStorage.removeItem('flb_token');
       sessionStorage.removeItem('flb_role');
-      token = ''; myRole = '';
+      sessionStorage.removeItem('flb_participant_id');
+      token = ''; myRole = ''; myParticipantId = '';
       currentConversationId = '';
       currentDbGeneration = '';
       knownConversations = [];
@@ -1728,11 +1756,27 @@
       if (eventSource) { eventSource.close(); eventSource = null; }
       resetBoard();
       closeImprovementsModal();
+      if (typeof closeLlmModal === 'function') closeLlmModal();
       if (typeof closeSearchModal === 'function') closeSearchModal();
       if (typeof closeFilesModal === 'function') closeFilesModal();
       if (typeof closeAgentsModal === 'function') closeAgentsModal();
-      document.getElementById('improvements-list').textContent = '';
-      document.getElementById('improvement-detail-content').value = '';
+      const sidebar = document.getElementById('workspace-sidebar');
+      if (sidebar) sidebar.classList.add('hidden');
+      for (const id of ['unlock-token', 'content', 'wake-secret-input', 'improvement-detail-content']) {
+        const el = document.getElementById(id);
+        if (el) el.value = '';
+      }
+      for (const id of [
+        'improvements-list', 'search-results-container', 'transfers-list',
+        'participants-list', 'wakes-list', 'sidebar-channels-list', 'sidebar-dms-list',
+      ]) {
+        const el = document.getElementById(id);
+        if (el) el.textContent = '';
+      }
+      const tokenBox = document.getElementById('new-part-token-box');
+      if (tokenBox) { tokenBox.textContent = ''; tokenBox.classList.add('hidden'); }
+      const stuckBanner = document.getElementById('stuck-readers-banner');
+      if (stuckBanner) { stuckBanner.textContent = ''; stuckBanner.classList.add('hidden'); }
       document.getElementById('composer').classList.remove('visible');
       const badge = document.getElementById('my-role');
       badge.classList.add('hidden');
@@ -1749,7 +1793,7 @@
         return;
       }
       showBoard();
-      if (typeof refreshWorkspaceData === 'function') refreshWorkspaceData();
+      if (typeof refreshWorkspaceData === 'function') await refreshWorkspaceData();
       await fetchMessages(true);
       if (token && myRole) await startStream();
     }
@@ -1768,8 +1812,13 @@
         if (version !== sessionVersion) return false;
         token = tkn;
         myRole = data.role;
+        myParticipantId = data.participant?.id || '';
         sessionStorage.setItem('flb_token', token);
         sessionStorage.setItem('flb_role', myRole);
+        if (myParticipantId) sessionStorage.setItem('flb_participant_id', myParticipantId);
+        else sessionStorage.removeItem('flb_participant_id');
+        const unlockInput = document.getElementById('unlock-token');
+        if (unlockInput) unlockInput.value = '';
         return true;
       } catch (e) {
         errEl.textContent = 'Network error.';
@@ -1791,9 +1840,9 @@
         ta.style.opacity = '0';
         document.body.appendChild(ta);
         ta.select();
-        document.execCommand('copy');
+        const ok = Boolean(document.execCommand('copy'));
         document.body.removeChild(ta);
-        return true;
+        return ok;
       } catch (_) {
         return false;
       }
@@ -1942,13 +1991,19 @@
         if (statusEl) statusEl.value = statusVal;
       }
 
-      // Detect Order / Task ID
-      const orderMatch = trimmed.match(/\bORDER(?:\s*ID)?:\s*([A-Za-z0-9_\-]+)\b/i);
+      // Detect Order / Task ID (skipping N/A, NONE, or dash placeholders)
+      const orderMatch = trimmed.match(/\bORDER(?:\s*ID)?:\s*([^\s,]+)/i);
       if (orderMatch) {
-        const orderIdVal = orderMatch[1].trim();
-        const taskInput = document.getElementById('composer-task-id');
-        if (taskInput && !taskInput.value) {
-          taskInput.value = orderIdVal;
+        const rawOrderId = orderMatch[1].trim();
+        if (
+          rawOrderId &&
+          !/^(?:n\/a|none|-)$/i.test(rawOrderId) &&
+          /^[A-Za-z0-9_-]+$/.test(rawOrderId)
+        ) {
+          const taskInput = document.getElementById('composer-task-id');
+          if (taskInput && !taskInput.value) {
+            taskInput.value = rawOrderId;
+          }
         }
       }
 
@@ -1981,8 +2036,11 @@
       const textNodes = [];
       let current;
       while ((current = walker.nextNode())) {
+        if (current.parentElement && typeof current.parentElement.closest === 'function' && current.parentElement.closest('code, pre, a')) {
+          continue;
+        }
         const parentTag = current.parentElement?.tagName;
-        if (parentTag === 'CODE' || parentTag === 'PRE') continue;
+        if (parentTag === 'CODE' || parentTag === 'PRE' || parentTag === 'A') continue;
         if (current.nodeValue && current.nodeValue.includes('@')) textNodes.push(current);
       }
       const mentionRe = /(^|[^A-Za-z0-9_.@/\\-])(@[A-Za-z][A-Za-z0-9_-]{0,63})/g;
@@ -2127,6 +2185,7 @@
     }
 
     async function selectConversation(convId, label) {
+      boardVersion++;
       currentConversationId = convId || '';
       const pill = document.getElementById('active-conv-pill');
       if (pill) pill.textContent = label || 'All messages';
@@ -2161,8 +2220,7 @@
     }
 
     async function openDirectChatFromUi(targetPid) {
-      const activePid = knownParticipants.find(p => !p.removed_at && p.id !== targetPid)?.id;
-      if (!activePid) {
+      if (!myParticipantId || myParticipantId === targetPid) {
         const contentEl = document.getElementById('content');
         const target = knownParticipants.find(p => p.id === targetPid);
         if (contentEl && target) {
@@ -2175,8 +2233,9 @@
         const res = await fetch('/api/conversations/direct', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', ...authHeaders() },
-          body: JSON.stringify({ participant_id: activePid, target_participant_id: targetPid }),
+          body: JSON.stringify({ participant_id: myParticipantId, target_participant_id: targetPid }),
         });
+        if (res.status === 401 || res.status === 403) { lock(); return; }
         if (!res.ok) return;
         const data = await res.json();
         await refreshWorkspaceData();
@@ -2394,6 +2453,11 @@
     function closeAgentsModal() {
       const modal = document.getElementById('agents-modal');
       if (modal) modal.classList.add('hidden');
+      const tokenBox = document.getElementById('new-part-token-box');
+      if (tokenBox) {
+        tokenBox.textContent = '';
+        tokenBox.classList.add('hidden');
+      }
     }
 
     function setAgentsTab(tab) {
@@ -2522,34 +2586,60 @@
     async function renameParticipantFromUi(pid, currentName) {
       const next = prompt('New handle name:', currentName);
       if (!next || next.trim() === currentName) return;
-      const res = await fetch(`/api/participants/${encodeURIComponent(pid)}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json', ...authHeaders() },
-        body: JSON.stringify({ name: next.trim() }),
-      });
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        alert(err.error?.message || err.detail || 'Rename failed');
-        return;
+      try {
+        const res = await fetch(`/api/participants/${encodeURIComponent(pid)}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json', ...authHeaders() },
+          body: JSON.stringify({ name: next.trim() }),
+        });
+        if (res.status === 401) { lock(); return; }
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          alert(err.error?.message || err.detail || 'Rename failed');
+          return;
+        }
+        await loadParticipantsTab();
+      } catch (_) {
+        alert('Network error');
       }
-      await loadParticipantsTab();
     }
 
     async function toggleParticipantRemoved(pid, isRemoved) {
       const action = isRemoved ? 'restore' : 'remove';
-      const res = await fetch(`/api/participants/${encodeURIComponent(pid)}/${action}`, {
-        method: 'POST',
-        headers: authHeaders(),
-      });
-      if (res.ok) await loadParticipantsTab();
+      try {
+        const res = await fetch(`/api/participants/${encodeURIComponent(pid)}/${action}`, {
+          method: 'POST',
+          headers: authHeaders(),
+        });
+        if (res.status === 401) { lock(); return; }
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          alert(err.error?.message || err.detail || `Failed to ${action} participant`);
+          return;
+        }
+        await loadParticipantsTab();
+      } catch (_) {
+        alert('Network error');
+      }
     }
 
     async function updateParticipantCadence(pid, cadence) {
-      await fetch(`/api/participants/${encodeURIComponent(pid)}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json', ...authHeaders() },
-        body: JSON.stringify({ wake_cadence: cadence }),
-      });
+      try {
+        const res = await fetch(`/api/participants/${encodeURIComponent(pid)}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json', ...authHeaders() },
+          body: JSON.stringify({ wake_cadence: cadence }),
+        });
+        if (res.status === 401) { lock(); return; }
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          alert(err.error?.message || err.detail || 'Failed to update wake cadence');
+          await loadParticipantsTab();
+        }
+      } catch (_) {
+        alert('Network error');
+        await loadParticipantsTab();
+      }
     }
 
     async function loadWakesTab() {
@@ -2604,39 +2694,62 @@
       const url = (document.getElementById('wake-url-input')?.value || '').trim();
       const secret = (document.getElementById('wake-secret-input')?.value || '').trim() || null;
       if (!participant_id || !url) { alert('Select a participant and enter a URL.'); return; }
-      const res = await fetch('/api/wakes', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...authHeaders() },
-        body: JSON.stringify({ participant_id, kind, url, secret }),
-      });
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        alert(err.error?.message || err.detail || 'Failed to add wake');
-        return;
+      try {
+        const res = await fetch('/api/wakes', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...authHeaders() },
+          body: JSON.stringify({ participant_id, kind, url, secret }),
+        });
+        if (res.status === 401) { lock(); return; }
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          alert(err.error?.message || err.detail || 'Failed to add wake');
+          return;
+        }
+        document.getElementById('wake-url-input').value = '';
+        document.getElementById('wake-secret-input').value = '';
+        await loadWakesTab();
+      } catch (_) {
+        alert('Network error');
       }
-      document.getElementById('wake-url-input').value = '';
-      document.getElementById('wake-secret-input').value = '';
-      await loadWakesTab();
     }
 
     async function testWakeFromUi(wakeId) {
-      const res = await fetch(`/api/wakes/${encodeURIComponent(wakeId)}/test`, {
-        method: 'POST',
-        headers: authHeaders(),
-      });
-      if (res.ok) {
+      try {
+        const res = await fetch(`/api/wakes/${encodeURIComponent(wakeId)}/test`, {
+          method: 'POST',
+          headers: authHeaders(),
+        });
+        if (res.status === 401) { lock(); return; }
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          alert(err.error?.message || err.detail || 'Failed to test wake');
+          return;
+        }
         const data = await res.json();
         alert(data.ok ? 'Test wake succeeded!' : `Test wake failed: ${data.error}`);
         await loadWakesTab();
+      } catch (_) {
+        alert('Network error');
       }
     }
 
     async function deleteWakeFromUi(wakeId) {
-      const res = await fetch(`/api/wakes/${encodeURIComponent(wakeId)}`, {
-        method: 'DELETE',
-        headers: authHeaders(),
-      });
-      if (res.ok) await loadWakesTab();
+      try {
+        const res = await fetch(`/api/wakes/${encodeURIComponent(wakeId)}`, {
+          method: 'DELETE',
+          headers: authHeaders(),
+        });
+        if (res.status === 401) { lock(); return; }
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          alert(err.error?.message || err.detail || 'Failed to delete wake');
+          return;
+        }
+        await loadWakesTab();
+      } catch (_) {
+        alert('Network error');
+      }
     }
 
     // Wire events

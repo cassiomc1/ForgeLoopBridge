@@ -10,9 +10,11 @@ import logging
 import math
 import os
 import secrets
+import shlex
 import time
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -243,6 +245,21 @@ _post_timestamps: dict[str, deque[float]] = defaultdict(deque)
 _rl_lock = asyncio.Lock()
 _sse_ticket_timestamps: dict[str, deque[float]] = defaultdict(deque)
 _sse_ticket_rl_lock = asyncio.Lock()
+_last_seen_cache: dict[str, float] = {}
+_LAST_SEEN_THROTTLE_SECONDS = 30.0
+_MAX_RATE_LIMIT_KEYS = 4096
+_current_mcp_request: ContextVar[Request | None] = ContextVar("_current_mcp_request", default=None)
+
+
+def _evict_rate_limit_buckets(buckets: dict[str, deque[float]], now: float, window_seconds: float) -> None:
+    if len(buckets) <= _MAX_RATE_LIMIT_KEYS:
+        return
+    for k in list(buckets.keys()):
+        dq = buckets[k]
+        while dq and now - dq[0] > window_seconds:
+            dq.popleft()
+        if not dq:
+            buckets.pop(k, None)
 
 
 def _retry_after_seconds(window: deque[float], now: float, window_seconds: float) -> int:
@@ -257,6 +274,7 @@ def _retry_after_seconds(window: deque[float], now: float, window_seconds: float
 async def check_rate_limit(key: str) -> None:
     now = time.monotonic()
     async with _rl_lock:
+        _evict_rate_limit_buckets(_post_timestamps, now, RATE_LIMIT_WINDOW)
         window = _post_timestamps[key]
         while window and now - window[0] > RATE_LIMIT_WINDOW:
             window.popleft()
@@ -271,10 +289,11 @@ async def check_rate_limit(key: str) -> None:
         window.append(now)
 
 
-async def check_sse_ticket_rate_limit(role: str) -> None:
+async def check_sse_ticket_rate_limit(key: str) -> None:
     now = time.monotonic()
     async with _sse_ticket_rl_lock:
-        window = _sse_ticket_timestamps[role]
+        _evict_rate_limit_buckets(_sse_ticket_timestamps, now, SSE_TICKET_RATE_WINDOW)
+        window = _sse_ticket_timestamps[key]
         while window and now - window[0] > SSE_TICKET_RATE_WINDOW:
             window.popleft()
         if len(window) >= SSE_TICKET_RATE_LIMIT:
@@ -780,19 +799,30 @@ async def resolve_token_auth(token: str, *, used_query_token: bool = False) -> A
                 (token_hash,),
             )
             row = await cur.fetchone()
-        except Exception:
-            row = None
+        except aiosqlite.OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                row = None
+            else:
+                logger.exception("Database error during participant token lookup")
+                raise HTTPException(status_code=503, detail="Database temporarily unavailable") from exc
+        except aiosqlite.Error as exc:
+            logger.exception("Database error during participant token lookup")
+            raise HTTPException(status_code=503, detail="Database temporarily unavailable") from exc
         if row is not None:
             if row["removed_at"] is not None:
                 raise HTTPException(status_code=403, detail="Participant has been removed")
-            await db.execute(
-                "UPDATE participants SET last_seen_at = ? WHERE id = ?",
-                (time.time(), row["id"]),
-            )
-            await db.commit()
+            now_mono = time.monotonic()
+            pid_val = row["id"]
+            if now_mono - _last_seen_cache.get(pid_val, 0.0) >= _LAST_SEEN_THROTTLE_SECONDS:
+                _last_seen_cache[pid_val] = now_mono
+                await db.execute(
+                    "UPDATE participants SET last_seen_at = ? WHERE id = ?",
+                    (time.time(), pid_val),
+                )
+                await db.commit()
             return AuthContext(
                 role=normalize_role(row["role"]),
-                participant_id=row["id"],
+                participant_id=pid_val,
                 participant_name=row["name"],
                 participant_kind=row["kind"],
                 agent_type=row["agent_type"],
@@ -834,12 +864,16 @@ async def require_reader(request: Request, token: str | None) -> str:
 
 
 # ─── Database ─────────────────────────────────────────────────────────────────
+DB_BUSY_TIMEOUT_MS = 10000
+
+
 @asynccontextmanager
 async def connect_db():
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    async with aiosqlite.connect(DB_PATH, timeout=10) as conn:
+    if not DB_PATH.parent.exists():
+        DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    async with aiosqlite.connect(DB_PATH, timeout=DB_BUSY_TIMEOUT_MS / 1000.0) as conn:
         conn.row_factory = aiosqlite.Row
-        await conn.execute("PRAGMA busy_timeout=5000")
+        await conn.execute(f"PRAGMA busy_timeout={DB_BUSY_TIMEOUT_MS}")
         await conn.execute("PRAGMA synchronous=NORMAL")
         yield conn
         if conn.in_transaction:
@@ -953,6 +987,8 @@ async def lifespan(app: FastAPI):
     _subscribers.clear()
     _sse_tickets.clear()
     _sse_ticket_timestamps.clear()
+    _post_timestamps.clear()
+    _last_seen_cache.clear()
     _notifier.clear()
     _transfer_tickets.clear()
     _stuck_readers.clear()
@@ -968,7 +1004,7 @@ app = FastAPI(
 app.add_middleware(
     CORSMiddleware,
     allow_origins=CORS_ALLOW_ORIGINS,
-    allow_credentials=True,
+    allow_credentials=("*" not in CORS_ALLOW_ORIGINS),
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -1487,6 +1523,7 @@ async def get_messages(
             fetched = await db.execute_fetchall(query, params)
             return current_gen, fetched, False
 
+    seq = _notifier.version
     current_gen, rows, gen_mismatch = await _run_query()
     if gen_mismatch:
         return JSONResponse(
@@ -1515,9 +1552,12 @@ async def get_messages(
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
-            notified = await _notifier.wait_for_message(remaining, request=request)
+            notified = await _notifier.wait_for_message(
+                remaining, request=request, since_version=seq
+            )
             if not notified:
                 break
+            seq = _notifier.version
             current_gen, rows, gen_mismatch = await _run_query()
             if gen_mismatch:
                 return JSONResponse(
@@ -1552,6 +1592,7 @@ async def _create_message_internal(
     auth: AuthContext,
     *,
     is_system_notice: bool = False,
+    broadcast_message: bool = True,
 ) -> MessageOut:
     role = auth.role
     rate_key = auth.participant_id or role
@@ -1631,6 +1672,12 @@ async def _create_message_internal(
                     raise HubServiceError("E_HUB_PARTICIPANT_NOT_FOUND", "Participant not found", status_code=404)
                 if part["removed_at"] is not None:
                     raise HubServiceError("E_HUB_PARTICIPANT_REMOVED", "Participant is removed", status_code=403)
+                if auth.role != "master" and normalize_role(part["role"]) != auth.role:
+                    raise HubServiceError(
+                        "E_HUB_PARTICIPANT_MISMATCH",
+                        "Cannot post on behalf of a participant with a different role",
+                        status_code=403,
+                    )
                 sender_pid = part["id"]
                 sender_name = part["name"]
 
@@ -1671,8 +1718,11 @@ async def _create_message_internal(
                     "Cannot post into an archived channel",
                     status_code=409,
                 )
-            if conv["kind"] == "direct" and sender_pid is not None:
-                if sender_pid not in {conv.get("participant_low_id"), conv.get("participant_high_id")}:
+            if conv["kind"] == "direct":
+                if sender_pid is None or sender_pid not in {
+                    conv.get("participant_low_id"),
+                    conv.get("participant_high_id"),
+                }:
                     raise HubServiceError(
                         "E_HUB_DIRECT_FORBIDDEN",
                         "Only the two participants of a direct chat can send into it",
@@ -1716,10 +1766,20 @@ async def _create_message_internal(
         if envelope is not None:
             target = await _find_message_by_id(db, reply_to_id) if reply_to_id is not None else None
             target_typed = _typed_envelope_from_row(target) if target is not None else None
-            validate_reply_relationship(envelope, role, target, target_typed)
+            validate_reply_relationship(
+                envelope,
+                role,
+                target,
+                target_typed,
+                conversation_id=target_conversation_id,
+            )
         elif reply_to_id is not None:
             target = await _find_message_by_id(db, reply_to_id)
-            if target is None:
+            if (
+                target is None
+                or target["deleted_at"] is not None
+                or (target["conversation_id"] or GENERAL_CONVERSATION_ID) != target_conversation_id
+            ):
                 raise BridgeProtocolError(
                     E_BRIDGE_REPLY_NOT_FOUND,
                     f"reply target {reply_to_id} was not found",
@@ -1838,9 +1898,12 @@ async def _create_message_internal(
                 dm_high_id=dm_high_id,
                 now=created_at,
             )
-            await _mcp_event_webhooks.schedule_matching_subscriptions(db, now=created_at)
         except Exception as exc:
             logger.warning("Failed to schedule wake targets: %s", exc)
+        try:
+            await _mcp_event_webhooks.schedule_matching_subscriptions(db, now=created_at)
+        except Exception as exc:
+            logger.warning("Failed to schedule MCP event webhooks: %s", exc)
 
     out = MessageOut(
         id=int(msg_id),
@@ -1870,7 +1933,8 @@ async def _create_message_internal(
         next_action=msg.next_action,
         reason_code=msg.reason_code,
     )
-    broadcast(out)
+    if broadcast_message:
+        broadcast(out)
     return out
 
 
@@ -1891,7 +1955,7 @@ async def delete_message(message_id: int, request: Request, token: str | None = 
 
     async with connect_db() as db:
         cursor = await db.execute(
-            "SELECT id, role, deleted_at FROM messages WHERE id = ?",
+            "SELECT id, role, sender_participant_id, deleted_at FROM messages WHERE id = ?",
             (message_id,),
         )
         row = await cursor.fetchone()
@@ -1899,6 +1963,13 @@ async def delete_message(message_id: int, request: Request, token: str | None = 
             raise HTTPException(status_code=404, detail="Message not found")
         if normalize_role(row["role"]) != normalize_role(auth.role):
             raise HTTPException(status_code=403, detail="Only the author can delete this message")
+        if (
+            auth.role != "master"
+            and row["sender_participant_id"] is not None
+            and auth.participant_id is not None
+            and row["sender_participant_id"] != auth.participant_id
+        ):
+            raise HTTPException(status_code=403, detail="Only the message author can delete this message")
         if APPEND_ONLY_MODE:
             await db.execute(
                 "UPDATE messages SET deleted_at = ? WHERE id = ?",
@@ -1933,9 +2004,9 @@ async def whoami(request: Request, token: str | None = None):
 @app.post("/api/stream-ticket")
 async def stream_ticket(request: Request):
     """Issue a short-lived ticket for browser EventSource connections."""
-    role = await require_reader(request, None)
-    await check_sse_ticket_rate_limit(role)
-    ticket, expires_in = await issue_sse_ticket(role)
+    auth = await require_auth(request, None, allow_query_token=True)
+    await check_sse_ticket_rate_limit(auth.participant_id or auth.role)
+    ticket, expires_in = await issue_sse_ticket(auth.role)
     return {"ticket": ticket, "expires_in": expires_in}
 
 
@@ -2292,10 +2363,22 @@ async def llms_txt(request: Request):
 async def get_context_endpoint(request: Request, participant_id: str | None = None):
     """Return server generation, active participants, channels, DMs, and General preview."""
     auth = await require_auth(request, allow_query_token=False)
+    if (
+        auth.role != "master"
+        and auth.participant_id is not None
+        and participant_id is not None
+        and participant_id != auth.participant_id
+    ):
+        raise HTTPException(status_code=403, detail="Cannot inspect another participant's context")
+    effective_pid = (
+        participant_id or auth.participant_id
+        if auth.role == "master"
+        else (auth.participant_id or participant_id)
+    )
     async with connect_db() as db:
         return await get_hub_context(
             db,
-            participant_id=participant_id or auth.participant_id,
+            participant_id=effective_pid,
             message_select=MESSAGE_SELECT,
             message_row_converter=_message_out_from_row,
         )
@@ -2308,6 +2391,11 @@ async def _register_participant_internal(auth: AuthContext, payload: Participant
             raise HTTPException(
                 status_code=403,
                 detail="Only Master can register a master or person participant",
+            )
+        if payload.wake_cadence != "every_minute":
+            raise HTTPException(
+                status_code=403,
+                detail="Only Master can configure wake_cadence",
             )
     async with connect_db() as db:
         return await register_participant(
@@ -2521,25 +2609,43 @@ async def _get_updates_internal(
     plugin: str | None = None,
     request: Request | None = None,
 ) -> dict[str, Any]:
+    if (
+        auth.role != "master"
+        and auth.participant_id is not None
+        and participant_id is not None
+        and participant_id != auth.participant_id
+    ):
+        raise HTTPException(status_code=403, detail="Cannot poll updates for another participant")
     effective_pid = auth.participant_id or participant_id
     clamped_wait = max(0.0, min(float(wait_seconds), MAX_LONG_POLL_SECONDS))
     clamped_limit = max(1, min(int(limit), 500))
 
+    if effective_pid and (auth.role != "master" and auth.participant_id is None):
+        async with connect_db() as db:
+            part = await get_participant(db, effective_pid)
+            if part is not None and normalize_role(part["role"]) != auth.role:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Cannot poll updates for a participant with a different role",
+                )
+
+    if effective_pid and plugin:
+        parts = plugin.split("@", 1)
+        pname = parts[0][:64]
+        pver = parts[1][:64] if len(parts) > 1 else None
+        async with connect_db() as db:
+            await db.execute(
+                """
+                UPDATE participants
+                SET plugin_name = ?, plugin_version = COALESCE(?, plugin_version), last_seen_at = ?
+                WHERE id = ?
+                """,
+                (pname, pver, time.time(), effective_pid),
+            )
+            await db.commit()
+
     async def _query_once() -> dict[str, Any]:
         async with connect_db() as db:
-            if effective_pid and plugin:
-                parts = plugin.split("@", 1)
-                pname = parts[0][:64]
-                pver = parts[1][:64] if len(parts) > 1 else None
-                await db.execute(
-                    """
-                    UPDATE participants
-                    SET plugin_name = ?, plugin_version = COALESCE(?, plugin_version), last_seen_at = ?
-                    WHERE id = ?
-                    """,
-                    (pname, pver, time.time(), effective_pid),
-                )
-                await db.commit()
             return await fetch_updates_page(
                 db,
                 after_id=after_id,
@@ -2554,6 +2660,7 @@ async def _get_updates_internal(
                 message_row_converter=_message_out_from_row,
             )
 
+    seq = _notifier.version
     page = await _query_once()
     if clamped_wait > 0 and not page["generation_mismatch"] and not page["messages"]:
         deadline = time.monotonic() + clamped_wait
@@ -2561,9 +2668,12 @@ async def _get_updates_internal(
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
-            notified = await _notifier.wait_for_message(remaining, request=request)
+            notified = await _notifier.wait_for_message(
+                remaining, request=request, since_version=seq
+            )
             if not notified:
                 break
+            seq = _notifier.version
             page = await _query_once()
 
     if not page["generation_mismatch"]:
@@ -2652,6 +2762,13 @@ async def _create_signal_internal(auth: AuthContext, body: SignalCreate) -> dict
     if auth.participant_id is not None and body.participant_id and body.participant_id != auth.participant_id:
         raise HTTPException(status_code=403, detail="Cannot create a signal link for another participant")
     async with connect_db() as db:
+        if auth.role != "master" and auth.participant_id is None:
+            part = await get_participant(db, pid)
+            if part is not None and normalize_role(part["role"]) != auth.role:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Cannot create a signal link for a participant with a different role",
+                )
         return await create_or_rotate_signal(
             db,
             participant_id=pid,
@@ -2687,6 +2804,13 @@ async def revoke_signals_by_participant_endpoint(
     if not pid:
         raise HTTPException(status_code=400, detail="participant_id is required")
     async with connect_db() as db:
+        if auth.role != "master" and auth.participant_id is None:
+            part = await get_participant(db, pid)
+            if part is not None and normalize_role(part["role"]) != auth.role:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Cannot revoke a signal link for a participant with a different role",
+                )
         removed = await revoke_signals(db, participant_id=pid)
     return {"removed": removed}
 
@@ -2696,14 +2820,22 @@ async def revoke_signal_by_id_endpoint(signal_id: str, request: Request):
     """Revoke a specific signal link."""
     auth = await require_auth(request, allow_query_token=False)
     async with connect_db() as db:
-        if auth.role != "master" and auth.participant_id is not None:
+        if auth.role != "master":
             cur = await db.execute(
-                "SELECT participant_id FROM participant_signals WHERE id = ?",
+                """
+                SELECT s.participant_id, p.role AS participant_role
+                FROM participant_signals s
+                LEFT JOIN participants p ON p.id = s.participant_id
+                WHERE s.id = ?
+                """,
                 (signal_id,),
             )
             row = await cur.fetchone()
-            if row is not None and row["participant_id"] != auth.participant_id:
-                raise HTTPException(status_code=403, detail="Cannot revoke another participant's signal link")
+            if row is not None:
+                if auth.participant_id is not None and row["participant_id"] != auth.participant_id:
+                    raise HTTPException(status_code=403, detail="Cannot revoke another participant's signal link")
+                if auth.participant_id is None and row["participant_role"] and normalize_role(row["participant_role"]) != auth.role:
+                    raise HTTPException(status_code=403, detail="Cannot revoke another role's signal link")
         removed = await revoke_signals(db, signal_id=signal_id)
     return {"removed": removed}
 
@@ -2765,7 +2897,7 @@ async def prepare_transfer_endpoint(body: TransferPrepare, request: Request):
 @app.put("/api/transfers/{transfer_id}/upload")
 async def upload_transfer_endpoint(transfer_id: str, request: Request):
     """Step 2: Stream file bytes directly to disk with size and SHA-256 verification."""
-    await require_auth(request, allow_query_token=False)
+    auth = await require_auth(request, allow_query_token=False)
     async with connect_db() as db:
         return await stream_upload_transfer(
             db,
@@ -2773,6 +2905,8 @@ async def upload_transfer_endpoint(transfer_id: str, request: Request):
             uploads_dir=UPLOADS_DIR,
             chunks=request.stream(),
             max_transfer_bytes=MAX_TRANSFER_BYTES,
+            uploader_role=auth.role,
+            uploader_participant_id=auth.participant_id,
         )
 
 
@@ -2787,6 +2921,20 @@ async def _complete_transfer_internal(
         if row is None:
             raise HubServiceError("E_TRANSFER_NOT_FOUND", "Transfer not found", status_code=404)
         row_data = dict(row)
+        if auth.role != "master":
+            owner_pid = row_data.get("sender_participant_id")
+            if owner_pid is not None and auth.participant_id != owner_pid:
+                raise HubServiceError(
+                    "E_TRANSFER_FORBIDDEN",
+                    "Only the transfer creator or Master can complete this transfer",
+                    status_code=403,
+                )
+            if owner_pid is None and normalize_role(row_data["sender_role"]) != auth.role:
+                raise HubServiceError(
+                    "E_TRANSFER_FORBIDDEN",
+                    "Only the transfer creator or Master can complete this transfer",
+                    status_code=403,
+                )
         if float(row_data["expires_at"]) <= time.time() or row_data["status"] == "EXPIRED":
             raise HubServiceError("E_TRANSFER_EXPIRED", "Transfer has expired", status_code=410)
         if row_data["status"] == "COMPLETED" and row_data["message_id"] is not None:
@@ -2813,7 +2961,7 @@ async def _complete_transfer_internal(
         message_key=body.message_key or f"transfer-{transfer_id}",
         conversation_id=None if body.to_participant_id else conv_id,
         to_participant_id=body.to_participant_id,
-        participant_id=body.participant_id or row_data["sender_participant_id"],
+        participant_id=auth.participant_id or body.participant_id or row_data["sender_participant_id"],
         transfer_id=transfer_id,
         payload={
             "transfer": {
@@ -2827,19 +2975,20 @@ async def _complete_transfer_internal(
             }
         },
     )
-    created_msg = await _create_message_internal(msg, auth)
+    created_msg = await _create_message_internal(msg, auth, broadcast_message=False)
 
     async with connect_db() as db:
         await db.execute(
             """
             UPDATE file_transfers
             SET status = 'COMPLETED', message_id = ?, conversation_id = ?
-            WHERE id = ?
+            WHERE id = ? AND status IN ('UPLOADED', 'COMPLETED')
             """,
             (created_msg.id, created_msg.conversation_id, transfer_id),
         )
         await db.commit()
         details = await get_transfer_details(db, transfer_id=transfer_id, uploads_dir=UPLOADS_DIR)
+    broadcast(created_msg)
     return {"transfer": details, "message": created_msg.model_dump(mode="json")}
 
 
@@ -2891,6 +3040,8 @@ async def _issue_transfer_download_ticket_internal(
         )
     ticket, expires_in = _transfer_tickets.issue(transfer_id, TRANSFER_TICKET_TTL)
     download_url = f"/api/transfers/{transfer_id}/download?ticket={ticket}"
+    quoted_name = shlex.quote(details["name"])
+    quoted_sha = shlex.quote(details["sha256"])
     return {
         "transfer_id": transfer_id,
         "name": details["name"],
@@ -2901,8 +3052,8 @@ async def _issue_transfer_download_ticket_internal(
         "download_url": download_url,
         "expires_in": expires_in,
         "verify_command": (
-            f'curl -fsSL "$BRIDGE_URL{download_url}" -o "{details["name"]}" && '
-            f'echo "{details["sha256"]}  {details["name"]}" | (shasum -a 256 -c - 2>/dev/null || sha256sum -c -)'
+            f'curl -fsSL "$BRIDGE_URL{download_url}" -o {quoted_name} && '
+            f"printf '%s  %s\\n' {quoted_sha} {quoted_name} | (shasum -a 256 -c - 2>/dev/null || sha256sum -c -)"
         ),
     }
 
@@ -2926,18 +3077,12 @@ async def download_transfer_endpoint(
     ticket: str | None = None,
 ):
     """Download transfer bytes via short-lived ticket or Bearer auth."""
+    auth: AuthContext | None = None
     if ticket:
         if not _transfer_tickets.validate(ticket, transfer_id):
             raise HTTPException(status_code=401, detail="Invalid or expired transfer download ticket")
     else:
         auth = await require_auth(request, allow_query_token=False)
-        async with connect_db() as db:
-            await record_transfer_fetch(
-                db,
-                transfer_id=transfer_id,
-                reader_key=auth.participant_id or f"role:{auth.role}",
-                participant_id=auth.participant_id,
-            )
 
     async with connect_db() as db:
         cur = await db.execute("SELECT * FROM file_transfers WHERE id = ?", (transfer_id,))
@@ -2949,9 +3094,16 @@ async def download_transfer_endpoint(
             raise HTTPException(status_code=410, detail="Transfer has expired")
         if row_data["status"] not in {"UPLOADED", "COMPLETED"}:
             raise HTTPException(status_code=409, detail="Transfer is not ready for download")
+        if auth is not None:
+            await record_transfer_fetch(
+                db,
+                transfer_id=transfer_id,
+                reader_key=auth.participant_id or f"role:{auth.role}",
+                participant_id=auth.participant_id,
+            )
 
     blob_path = resolve_safe_blob_path(UPLOADS_DIR, row_data["storage_relpath"])
-    if not blob_path.is_file():
+    if not await asyncio.to_thread(blob_path.is_file):
         raise HTTPException(status_code=404, detail="Transfer file missing on disk")
 
     safe_filename = sanitize_content_disposition_filename(row_data["name"])
@@ -2981,6 +3133,8 @@ async def cleanup_transfers_endpoint(request: Request):
 async def create_wake_endpoint(body: WakeCreate, request: Request):
     """Register an outbound wake target (webhook, Claude routine, or opt-in local command)."""
     auth = await require_auth(request, allow_query_token=False)
+    if body.kind.strip().lower() == "local_command" and auth.role != "master":
+        raise HTTPException(status_code=403, detail="Only Master can register local_command wake targets")
     if auth.role != "master" and auth.participant_id != body.participant_id:
         raise HTTPException(status_code=403, detail="Cannot manage wakes for another participant")
     async with connect_db() as db:
@@ -3003,7 +3157,20 @@ async def create_wake_endpoint(body: WakeCreate, request: Request):
 async def list_wakes_endpoint(request: Request, participant_id: str | None = None):
     """List configured wake targets with masked secret hints."""
     auth = await require_auth(request, allow_query_token=False)
-    pid = participant_id if auth.role == "master" else (auth.participant_id or participant_id)
+    if auth.role == "master":
+        pid = participant_id
+    elif auth.participant_id is not None:
+        if participant_id is not None and participant_id != auth.participant_id:
+            raise HTTPException(status_code=403, detail="Cannot list another participant's wake targets")
+        pid = auth.participant_id
+    else:
+        if participant_id is None:
+            return []
+        async with connect_db() as db:
+            part = await get_participant(db, participant_id)
+            if part is not None and normalize_role(part["role"]) != auth.role:
+                raise HTTPException(status_code=403, detail="Cannot list another role's wake targets")
+        pid = participant_id
     async with connect_db() as db:
         return await _wake_scheduler.list_targets(db, participant_id=pid)
 
@@ -3028,10 +3195,12 @@ async def test_wake_endpoint(wake_id: str, request: Request):
     auth = await require_auth(request, allow_query_token=False)
     if auth.role != "master":
         async with connect_db() as db:
-            cur = await db.execute("SELECT participant_id FROM wake_targets WHERE id = ?", (wake_id,))
+            cur = await db.execute("SELECT participant_id, kind FROM wake_targets WHERE id = ?", (wake_id,))
             row = await cur.fetchone()
             if row is None:
                 raise HTTPException(status_code=404, detail="Wake target not found")
+            if row["kind"] == "local_command":
+                raise HTTPException(status_code=403, detail="Only Master can trigger local_command wakes")
             if row["participant_id"] != auth.participant_id:
                 raise HTTPException(status_code=403, detail="Cannot test another participant's wake target")
     results = await _wake_scheduler.dispatch_due(force_target_id=wake_id)
@@ -3092,27 +3261,36 @@ async def prune_retention_endpoint(body: RetentionPruneRequest, request: Request
     where_sql = " AND ".join(clauses)
     now = time.time()
     async with connect_db() as db:
+        await db.execute("BEGIN IMMEDIATE")
         cur = await db.execute(
             f"SELECT COUNT(*) AS cnt, MAX(id) AS max_id FROM messages WHERE {where_sql}",
             tuple(params),
         )
         summary = await cur.fetchone()
-        removed = int(summary["cnt"] or 0)
         max_removed_id = summary["max_id"]
-        if removed > 0:
-            await db.execute(f"DELETE FROM messages WHERE {where_sql}", tuple(params))
+        removed = 0
+        effective_pruned_id: int | None = None
+        if summary["cnt"] and int(summary["cnt"]) > 0:
+            del_cur = await db.execute(f"DELETE FROM messages WHERE {where_sql}", tuple(params))
+            removed = int(del_cur.rowcount or 0)
+            prev_cur = await db.execute(
+                "SELECT value FROM bridge_meta WHERE key = 'retention_pruned_through_id'"
+            )
+            prev_row = await prev_cur.fetchone()
+            prev_id = int(prev_row["value"]) if prev_row and prev_row["value"] else 0
+            effective_pruned_id = max(prev_id, int(max_removed_id))
             await db.execute(
                 "INSERT OR REPLACE INTO bridge_meta (key, value) VALUES ('retention_pruned_through_id', ?)",
-                (str(int(max_removed_id)),),
+                (str(effective_pruned_id),),
             )
             await db.execute(
                 "INSERT OR REPLACE INTO bridge_meta (key, value) VALUES ('retention_pruned_through_at', ?)",
                 (str(now),),
             )
-            await db.commit()
+        await db.commit()
     return {
         "removed": removed,
-        "pruned_through_id": int(max_removed_id) if max_removed_id is not None else None,
+        "pruned_through_id": effective_pruned_id,
         "pruned_through_at": now if removed > 0 else None,
     }
 
@@ -3120,10 +3298,22 @@ async def prune_retention_endpoint(body: RetentionPruneRequest, request: Request
 # ─── Native Streamable HTTP MCP Endpoint ──────────────────────────────────────
 def _build_mcp_services() -> MCPServices:
     async def svc_get_context(auth: AuthContext, participant_id: str | None) -> dict[str, Any]:
+        if (
+            auth.role != "master"
+            and auth.participant_id is not None
+            and participant_id is not None
+            and participant_id != auth.participant_id
+        ):
+            raise HTTPException(status_code=403, detail="Cannot inspect another participant's context")
+        effective_pid = (
+            participant_id or auth.participant_id
+            if auth.role == "master"
+            else (auth.participant_id or participant_id)
+        )
         async with connect_db() as db:
             return await get_hub_context(
                 db,
-                participant_id=participant_id or auth.participant_id,
+                participant_id=effective_pid,
                 message_select=MESSAGE_SELECT,
                 message_row_converter=_message_out_from_row,
             )
@@ -3156,6 +3346,7 @@ def _build_mcp_services() -> MCPServices:
             wait_seconds=float(args.get("wait_seconds", 0.0)),
             limit=int(args.get("limit", 100)),
             plugin=args.get("plugin"),
+            request=_current_mcp_request.get(),
         )
 
     async def svc_read_messages(_auth: AuthContext, args: dict[str, Any]) -> list[dict[str, Any]]:
@@ -3195,7 +3386,12 @@ def _build_mcp_services() -> MCPServices:
         latest = bool(args.get("latest", False))
         after_id = args.get("after_id")
         before_id = args.get("before_id")
-        sql, params, _ = _build_messages_sql(
+        if latest and (after_id is not None or before_id is not None):
+            raise HTTPException(
+                status_code=422,
+                detail="latest cannot be combined with after_id or before_id",
+            )
+        sql, params, empty_search = _build_messages_sql(
             filters,
             reply_to_id=None,
             after_id=after_id,
@@ -3204,6 +3400,8 @@ def _build_mcp_services() -> MCPServices:
             include_deleted=False,
             limit=limit,
         )
+        if empty_search:
+            return []
         async with connect_db() as db:
             rows = await db.execute_fetchall(sql, params)
         items = [_message_out_from_row(r).model_dump(mode="json") for r in rows]
@@ -3280,14 +3478,26 @@ def _build_mcp_services() -> MCPServices:
         ):
             raise HTTPException(status_code=403, detail="Cannot revoke another participant's signal link")
         async with connect_db() as db:
-            if signal_id and auth.role != "master" and auth.participant_id is not None:
+            if auth.role != "master" and auth.participant_id is None and target_pid:
+                part = await get_participant(db, target_pid)
+                if part is not None and normalize_role(part["role"]) != auth.role:
+                    raise HTTPException(status_code=403, detail="Cannot revoke another role's signal link")
+            if signal_id and auth.role != "master":
                 cur = await db.execute(
-                    "SELECT participant_id FROM participant_signals WHERE id = ?",
+                    """
+                    SELECT s.participant_id, p.role AS participant_role
+                    FROM participant_signals s
+                    LEFT JOIN participants p ON p.id = s.participant_id
+                    WHERE s.id = ?
+                    """,
                     (signal_id,),
                 )
                 row = await cur.fetchone()
-                if row is not None and row["participant_id"] != auth.participant_id:
-                    raise HTTPException(status_code=403, detail="Cannot revoke another participant's signal link")
+                if row is not None:
+                    if auth.participant_id is not None and row["participant_id"] != auth.participant_id:
+                        raise HTTPException(status_code=403, detail="Cannot revoke another participant's signal link")
+                    if auth.participant_id is None and row["participant_role"] and normalize_role(row["participant_role"]) != auth.role:
+                        raise HTTPException(status_code=403, detail="Cannot revoke another role's signal link")
             removed = await revoke_signals(
                 db,
                 signal_id=signal_id,
@@ -3296,7 +3506,20 @@ def _build_mcp_services() -> MCPServices:
         return {"removed": removed}
 
     async def svc_list_wakes(auth: AuthContext, participant_id: str | None) -> list[dict[str, Any]]:
-        pid = participant_id if auth.role == "master" else (auth.participant_id or participant_id)
+        if auth.role == "master":
+            pid = participant_id
+        elif auth.participant_id is not None:
+            if participant_id is not None and participant_id != auth.participant_id:
+                raise HTTPException(status_code=403, detail="Cannot list another participant's wake targets")
+            pid = auth.participant_id
+        else:
+            if participant_id is None:
+                return []
+            async with connect_db() as db:
+                part = await get_participant(db, participant_id)
+                if part is not None and normalize_role(part["role"]) != auth.role:
+                    raise HTTPException(status_code=403, detail="Cannot list another role's wake targets")
+            pid = participant_id
         async with connect_db() as db:
             return await _wake_scheduler.list_targets(db, participant_id=pid)
 
@@ -3416,9 +3639,14 @@ async def mcp_post_endpoint(request: Request):
                 )
 
         if method == "events/stream":
+            if payload.get("jsonrpc") != "2.0":
+                return JSONResponse(content=_jsonrpc_error(req_id, -32600, "Invalid JSON-RPC request"))
+            raw_stream_params = payload.get("params")
+            if raw_stream_params is not None and not isinstance(raw_stream_params, dict):
+                return JSONResponse(content=_jsonrpc_error(req_id, -32602, "params must be a JSON object"))
             try:
                 async with connect_db() as db:
-                    stream_ctx = await prepare_events_stream(db, auth, req_id, params)
+                    stream_ctx = await prepare_events_stream(db, auth, req_id, raw_stream_params or {})
             except MCPEventsError as exc:
                 return JSONResponse(content=_jsonrpc_error(req_id, exc.code, exc.message, exc.data))
             except HubServiceError as exc:
@@ -3426,7 +3654,7 @@ async def mcp_post_endpoint(request: Request):
 
             max_events_test: int | None = None
             raw_max_hdr = request.headers.get("X-MCP-Test-Max-Events")
-            if raw_max_hdr and raw_max_hdr.isdigit():
+            if raw_max_hdr and raw_max_hdr.isascii() and raw_max_hdr.isdigit():
                 max_events_test = int(raw_max_hdr)
 
             return StreamingResponse(
@@ -3447,12 +3675,16 @@ async def mcp_post_endpoint(request: Request):
             )
 
     base_url = str(request.base_url).rstrip("/")
-    result = await handle_mcp_message(
-        payload,
-        auth=auth,
-        services=_MCP_SERVICES,
-        base_url=base_url,
-    )
+    req_token = _current_mcp_request.set(request)
+    try:
+        result = await handle_mcp_message(
+            payload,
+            auth=auth,
+            services=_MCP_SERVICES,
+            base_url=base_url,
+        )
+    finally:
+        _current_mcp_request.reset(req_token)
     if result is None:
         return Response(status_code=202)
     return JSONResponse(content=result)

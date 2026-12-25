@@ -5,10 +5,11 @@ from __future__ import annotations
 import re
 from typing import Any
 
-# Strip fenced code blocks and inline code spans before matching handles.
-_CODE_SPAN_RE = re.compile(r"```[\s\S]*?(?:```|$)|`[^`\n]*`")
-# Match `@name` only at start of text or after chars that cannot belong to an address/path/handle.
-_TAGGED_RE = re.compile(r"(?<![A-Za-z0-9_.@/\\-])@([A-Za-z][A-Za-z0-9_-]{0,63})")
+# Strip fenced code blocks and inline code spans (including multi-backtick spans) before matching handles.
+_CODE_SPAN_RE = re.compile(r"```[\s\S]*?(?:```|$)|(`+)[^\n]*?\1")
+# Match `@name` only at start of text or after chars that cannot belong to an address/path/handle,
+# and do not match scoped package names (`@scope/pkg`) or truncated prefixes of >64-char tokens.
+_TAGGED_RE = re.compile(r"(?<![A-Za-z0-9_.@/\\-])@([A-Za-z][A-Za-z0-9_-]{0,63})(?![A-Za-z0-9_/\\-])")
 _MAX_TAGS = 64
 
 

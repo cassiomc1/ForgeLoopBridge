@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import os
 import re
 import secrets
+import shlex
 import time
 import uuid
 from collections.abc import AsyncIterator
@@ -16,6 +18,7 @@ from .service import HubServiceError
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _SAFE_BLOB_NAME_RE = re.compile(r"^(?:\.tmp-[0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.bin$")
+_CONTENT_TYPE_RE = re.compile(r"^[A-Za-z0-9!#$&^_.+-]+/[A-Za-z0-9!#$&^_.+-]+(?:\s*;\s*[A-Za-z0-9_.+-]+=[A-Za-z0-9_.+-]+)*$")
 
 
 def validate_transfer_name(raw: str) -> str:
@@ -24,7 +27,7 @@ def validate_transfer_name(raw: str) -> str:
         raise HubServiceError("E_TRANSFER_INVALID_NAME", "Transfer filename cannot be empty", status_code=422)
     if len(name.encode("utf-8")) > 255:
         raise HubServiceError("E_TRANSFER_INVALID_NAME", "Transfer filename exceeds 255 bytes", status_code=422)
-    if "/" in name or "\\" in name or ".." in name:
+    if name in {".", ".."} or "/" in name or "\\" in name or ".." in name:
         raise HubServiceError("E_TRANSFER_INVALID_NAME", "Transfer filename cannot contain path separators", status_code=422)
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in name):
         raise HubServiceError("E_TRANSFER_INVALID_NAME", "Transfer filename contains invalid control characters", status_code=422)
@@ -50,13 +53,21 @@ def resolve_safe_blob_path(uploads_dir: Path, storage_relpath: str) -> Path:
 
 
 def get_pack_command(folder: str = "<folder>") -> dict[str, str]:
-    safe_folder = folder.strip() or "<folder>"
+    raw_folder = str(folder).strip() if folder is not None else ""
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_folder):
+        raise HubServiceError(
+            "E_TRANSFER_INVALID_FOLDER",
+            "folder cannot contain control characters",
+            status_code=422,
+        )
+    safe_folder = raw_folder or "<folder>"
+    folder_arg = '"<folder>"' if safe_folder == "<folder>" else shlex.quote(safe_folder)
     cmd = (
-        f'OUT="/tmp/bridge-pack-$(date +%s).tar.gz" && '
-        f'tar -czf "$OUT" -C "{safe_folder}" . && '
+        f'OUT=$(mktemp /tmp/bridge-pack-XXXXXX.tar.gz) && '
+        f'tar -czf "$OUT" -C {folder_arg} . && '
         f'BYTES=$(wc -c < "$OUT" | tr -d " ") && '
         f'FILES=$(tar -tzf "$OUT" | wc -l | tr -d " ") && '
-        f'SHA=$( (shasum -a 256 "$OUT" 2>/dev/null || sha256sum "$OUT") | awk "{{print \\$1}}" ) && '
+        f'SHA=$( (shasum -a 256 "$OUT" 2>/dev/null || sha256sum "$OUT") | awk \'{{print $1}}\' ) && '
         f'printf "archive=%s\\nsize_bytes=%s\\nfile_count=%s\\nsha256=%s\\n" "$OUT" "$BYTES" "$FILES" "$SHA"'
     )
     return {
@@ -66,19 +77,28 @@ def get_pack_command(folder: str = "<folder>") -> dict[str, str]:
 
 
 def sanitize_content_disposition_filename(name: str) -> str:
-    cleaned = re.sub(r'["\\\r\n;]', "_", name)
+    cleaned = "".join(
+        ch if (32 <= ord(ch) <= 126 and ch not in {'"', "\\", ";"}) else "_"
+        for ch in name
+    ).strip()
     return cleaned or "download.bin"
 
 
 class TransferTicketStore:
     """Short-lived in-memory download tickets (never embeds auth tokens in URLs)."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, max_tickets: int = 10_000) -> None:
         self._tickets: dict[str, tuple[str, float]] = {}
+        self._max_tickets = max(64, max_tickets)
 
     def _purge(self, now: float) -> None:
-        for key, (_, exp) in list(self._tickets.items()):
-            if exp <= now:
+        expired = [key for key, (_, exp) in self._tickets.items() if exp <= now]
+        for key in expired:
+            self._tickets.pop(key, None)
+        if len(self._tickets) >= self._max_tickets:
+            overflow = len(self._tickets) - self._max_tickets + 1
+            oldest = sorted(self._tickets.items(), key=lambda item: item[1][1])[:overflow]
+            for key, _ in oldest:
                 self._tickets.pop(key, None)
 
     def issue(self, transfer_id: str, ttl_seconds: float) -> tuple[str, float]:
@@ -153,6 +173,18 @@ async def prepare_transfer(
             status_code=413,
         )
     clean_sha = validate_sha256(sha256)
+    if ttl_days < 1:
+        raise HubServiceError("E_TRANSFER_INVALID_TTL", "ttl_days must be at least 1", status_code=422)
+    clean_content_type: str | None = None
+    if content_type is not None and content_type.strip():
+        candidate_ct = content_type.strip()
+        if len(candidate_ct) > 128 or not _CONTENT_TYPE_RE.match(candidate_ct):
+            raise HubServiceError(
+                "E_TRANSFER_INVALID_CONTENT_TYPE",
+                "content_type must be a valid MIME type",
+                status_code=422,
+            )
+        clean_content_type = candidate_ct
     if clean_kind == "folder" and file_count is not None and file_count < 0:
         raise HubServiceError("E_TRANSFER_INVALID_COUNT", "file_count cannot be negative", status_code=422)
 
@@ -177,7 +209,7 @@ async def prepare_transfer(
             clean_kind,
             int(size_bytes),
             clean_sha,
-            content_type,
+            clean_content_type,
             file_count,
             relpath,
             conversation_id,
@@ -210,11 +242,27 @@ async def stream_upload_transfer(
     uploads_dir: Path,
     chunks: AsyncIterator[bytes],
     max_transfer_bytes: int,
+    uploader_role: str | None = None,
+    uploader_participant_id: str | None = None,
 ) -> dict[str, Any]:
     cur = await db.execute("SELECT * FROM file_transfers WHERE id = ?", (transfer_id,))
     row = await cur.fetchone()
     if row is None:
         raise HubServiceError("E_TRANSFER_NOT_FOUND", "Transfer not found", status_code=404)
+    if uploader_role is not None and uploader_role != "master":
+        owner_pid = row["sender_participant_id"]
+        if owner_pid is not None and uploader_participant_id != owner_pid:
+            raise HubServiceError(
+                "E_TRANSFER_FORBIDDEN",
+                "Only the transfer creator or Master can upload this transfer",
+                status_code=403,
+            )
+        if owner_pid is None and row["sender_role"] != uploader_role:
+            raise HubServiceError(
+                "E_TRANSFER_FORBIDDEN",
+                "Only the transfer creator or Master can upload this transfer",
+                status_code=403,
+            )
     now = time.time()
     if float(row["expires_at"]) <= now or row["status"] == "EXPIRED":
         raise HubServiceError("E_TRANSFER_EXPIRED", "Transfer has expired", status_code=410)
@@ -227,14 +275,15 @@ async def stream_upload_transfer(
 
     expected_size = int(row["size_bytes"])
     expected_sha = row["sha256"]
-    uploads_dir.mkdir(parents=True, exist_ok=True)
+    await asyncio.to_thread(uploads_dir.mkdir, parents=True, exist_ok=True)
     target_path = resolve_safe_blob_path(uploads_dir, str(row["storage_relpath"]))
     tmp_path = resolve_safe_blob_path(uploads_dir, f".tmp-{secrets.token_hex(16)}.bin")
 
     hasher = hashlib.sha256()
     received = 0
+    handle = await asyncio.to_thread(tmp_path.open, "wb")
     try:
-        with tmp_path.open("wb") as handle:
+        try:
             async for chunk in chunks:
                 if not chunk:
                     continue
@@ -245,8 +294,14 @@ async def stream_upload_transfer(
                         f"Uploaded bytes exceed declared size ({expected_size})",
                         status_code=413,
                     )
-                hasher.update(chunk)
-                handle.write(chunk)
+
+                def _write_and_hash(data: bytes) -> None:
+                    hasher.update(data)
+                    handle.write(data)
+
+                await asyncio.to_thread(_write_and_hash, chunk)
+        finally:
+            await asyncio.to_thread(handle.close)
 
         if received != expected_size:
             raise HubServiceError(
@@ -261,18 +316,52 @@ async def stream_upload_transfer(
                 f"SHA-256 mismatch (expected {expected_sha}, got {digest})",
                 status_code=400,
             )
-        os.replace(tmp_path, target_path)
+        await asyncio.to_thread(os.replace, tmp_path, target_path)
     except Exception:
-        tmp_path.unlink(missing_ok=True)
+        await asyncio.to_thread(tmp_path.unlink, missing_ok=True)
         raise
 
-    await db.execute(
-        "UPDATE file_transfers SET status = 'UPLOADED' WHERE id = ?",
-        (transfer_id,),
+    finish_now = time.time()
+    update_cur = await db.execute(
+        """
+        UPDATE file_transfers
+        SET status = 'UPLOADED'
+        WHERE id = ? AND status = 'PREPARED' AND expires_at > ?
+        """,
+        (transfer_id, finish_now),
     )
     await db.commit()
+    if (update_cur.rowcount or 0) != 1:
+        await asyncio.to_thread(target_path.unlink, missing_ok=True)
+        cur_after = await db.execute("SELECT status, expires_at FROM file_transfers WHERE id = ?", (transfer_id,))
+        after_row = await cur_after.fetchone()
+        if after_row is None:
+            raise HubServiceError("E_TRANSFER_NOT_FOUND", "Transfer not found", status_code=404)
+        if float(after_row["expires_at"]) <= finish_now or after_row["status"] == "EXPIRED":
+            raise HubServiceError("E_TRANSFER_EXPIRED", "Transfer expired during upload", status_code=410)
+        raise HubServiceError(
+            "E_TRANSFER_ALREADY_UPLOADED",
+            f"Transfer is already in state '{after_row['status']}'",
+            status_code=412,
+        )
     cur = await db.execute("SELECT * FROM file_transfers WHERE id = ?", (transfer_id,))
-    return _transfer_dict(await cur.fetchone(), now=now)
+    return _transfer_dict(await cur.fetchone(), now=finish_now)
+
+
+def _sweep_stale_temp_blobs(uploads_dir: Path, cutoff: float) -> None:
+    if not uploads_dir.is_dir():
+        return
+    try:
+        for entry in uploads_dir.iterdir():
+            if not entry.name.startswith(".tmp-") or not entry.name.endswith(".bin"):
+                continue
+            try:
+                if entry.stat().st_mtime < cutoff:
+                    entry.unlink(missing_ok=True)
+            except OSError:
+                pass
+    except OSError:
+        pass
 
 
 async def cleanup_expired_transfers(db: Any, *, uploads_dir: Path) -> int:
@@ -285,7 +374,7 @@ async def cleanup_expired_transfers(db: Any, *, uploads_dir: Path) -> int:
     for row in rows:
         try:
             path = resolve_safe_blob_path(uploads_dir, row["storage_relpath"])
-            path.unlink(missing_ok=True)
+            await asyncio.to_thread(path.unlink, missing_ok=True)
         except Exception:
             pass
         await db.execute(
@@ -295,6 +384,7 @@ async def cleanup_expired_transfers(db: Any, *, uploads_dir: Path) -> int:
         cleaned += 1
     if cleaned:
         await db.commit()
+    await asyncio.to_thread(_sweep_stale_temp_blobs, uploads_dir, now - 3600.0)
     return cleaned
 
 
