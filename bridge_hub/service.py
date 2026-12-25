@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 import secrets
+import sqlite3
 import time
 import uuid
 from typing import Any
@@ -172,32 +173,45 @@ async def register_participant(
     raw_token = f"flb_{secrets.token_urlsafe(32)}" if issue_token else None
     token_hash = hash_secret(raw_token) if raw_token else None
 
-    await db.execute(
-        """
-        INSERT INTO participants (
-            id, name, role, kind, agent_type, working_directory, joined_note,
-            token_hash, request_key, plugin_name, plugin_version, wake_cadence,
-            created_at, last_seen_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """,
-        (
-            participant_id,
-            clean_name,
-            norm_role,
-            clean_kind,
-            clean_agent_type,
-            working_directory,
-            joined_note,
-            token_hash,
-            request_key,
-            plugin_name,
-            plugin_version,
-            wake_cadence,
-            now,
-            now,
-        ),
-    )
-    await db.commit()
+    try:
+        await db.execute(
+            """
+            INSERT INTO participants (
+                id, name, role, kind, agent_type, working_directory, joined_note,
+                token_hash, request_key, plugin_name, plugin_version, wake_cadence,
+                created_at, last_seen_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                participant_id,
+                clean_name,
+                norm_role,
+                clean_kind,
+                clean_agent_type,
+                working_directory,
+                joined_note,
+                token_hash,
+                request_key,
+                plugin_name,
+                plugin_version,
+                wake_cadence,
+                now,
+                now,
+            ),
+        )
+        await db.commit()
+    except sqlite3.IntegrityError as exc:
+        await db.rollback()
+        if request_key:
+            cur = await db.execute("SELECT * FROM participants WHERE request_key = ?", (request_key,))
+            existing_req = await cur.fetchone()
+            if existing_req is not None:
+                return {"participant": _participant_dict(existing_req), "created": False}
+        raise HubServiceError(
+            "E_HUB_PARTICIPANT_EXISTS",
+            f"Participant '{clean_name}' already exists",
+            status_code=409,
+        ) from exc
     cur = await db.execute("SELECT * FROM participants WHERE id = ?", (participant_id,))
     row = await cur.fetchone()
     result: dict[str, Any] = {"participant": _participant_dict(row, now=now), "created": True}
@@ -280,30 +294,38 @@ async def update_participant(
             status_code=422,
         )
 
-    await db.execute(
-        """
-        UPDATE participants
-        SET name = ?,
-            working_directory = COALESCE(?, working_directory),
-            joined_note = COALESCE(?, joined_note),
-            plugin_name = COALESCE(?, plugin_name),
-            plugin_version = COALESCE(?, plugin_version),
-            wake_cadence = COALESCE(?, wake_cadence),
-            last_seen_at = ?
-        WHERE id = ?
-        """,
-        (
-            new_name,
-            working_directory,
-            joined_note,
-            plugin_name,
-            plugin_version,
-            wake_cadence,
-            now,
-            participant_id,
-        ),
-    )
-    await db.commit()
+    try:
+        await db.execute(
+            """
+            UPDATE participants
+            SET name = ?,
+                working_directory = COALESCE(?, working_directory),
+                joined_note = COALESCE(?, joined_note),
+                plugin_name = COALESCE(?, plugin_name),
+                plugin_version = COALESCE(?, plugin_version),
+                wake_cadence = COALESCE(?, wake_cadence),
+                last_seen_at = ?
+            WHERE id = ?
+            """,
+            (
+                new_name,
+                working_directory,
+                joined_note,
+                plugin_name,
+                plugin_version,
+                wake_cadence,
+                now,
+                participant_id,
+            ),
+        )
+        await db.commit()
+    except sqlite3.IntegrityError as exc:
+        await db.rollback()
+        raise HubServiceError(
+            "E_HUB_PARTICIPANT_EXISTS",
+            f"Participant '{new_name}' already exists",
+            status_code=409,
+        ) from exc
     cur = await db.execute("SELECT * FROM participants WHERE id = ?", (participant_id,))
     return _participant_dict(await cur.fetchone(), now=now)
 
@@ -419,15 +441,23 @@ async def create_channel(
     channel_id = str(uuid.uuid4())
     now = time.time()
     clean_desc = description.strip() if description and description.strip() else None
-    await db.execute(
-        """
-        INSERT INTO conversations (
-            id, kind, name, description, is_general, created_by_participant_id, created_at
-        ) VALUES (?, 'channel', ?, ?, 0, ?, ?)
-        """,
-        (channel_id, clean_name, clean_desc, created_by_participant_id, now),
-    )
-    await db.commit()
+    try:
+        await db.execute(
+            """
+            INSERT INTO conversations (
+                id, kind, name, description, is_general, created_by_participant_id, created_at
+            ) VALUES (?, 'channel', ?, ?, 0, ?, ?)
+            """,
+            (channel_id, clean_name, clean_desc, created_by_participant_id, now),
+        )
+        await db.commit()
+    except sqlite3.IntegrityError as exc:
+        await db.rollback()
+        raise HubServiceError(
+            "E_HUB_CHANNEL_EXISTS",
+            f"Channel '{clean_name}' already exists",
+            status_code=409,
+        ) from exc
     cur = await db.execute("SELECT * FROM conversations WHERE id = ?", (channel_id,))
     return _conversation_dict(await cur.fetchone())
 
@@ -456,14 +486,31 @@ async def set_channel_archived(
             status_code=409,
         )
     new_archived_at = time.time() if archived else None
-    await db.execute(
-        """
-        UPDATE conversations
-        SET archived_at = ?, revision = revision + 1
-        WHERE id = ?
-        """,
-        (new_archived_at, conversation_id),
-    )
+    if expected_revision is not None:
+        update_cur = await db.execute(
+            """
+            UPDATE conversations
+            SET archived_at = ?, revision = revision + 1
+            WHERE id = ? AND revision = ?
+            """,
+            (new_archived_at, conversation_id, expected_revision),
+        )
+        if (update_cur.rowcount or 0) != 1:
+            await db.rollback()
+            raise HubServiceError(
+                "E_HUB_REVISION_CONFLICT",
+                f"Conversation revision conflict (expected {expected_revision})",
+                status_code=409,
+            )
+    else:
+        await db.execute(
+            """
+            UPDATE conversations
+            SET archived_at = ?, revision = revision + 1
+            WHERE id = ?
+            """,
+            (new_archived_at, conversation_id),
+        )
     await db.commit()
     cur = await db.execute("SELECT * FROM conversations WHERE id = ?", (conversation_id,))
     return _conversation_dict(await cur.fetchone())
@@ -514,16 +561,31 @@ async def open_or_create_direct_chat(
 
     conv_id = str(uuid.uuid4())
     now = time.time()
-    await db.execute(
-        """
-        INSERT INTO conversations (
-            id, kind, participant_low_id, participant_high_id,
-            created_by_participant_id, created_at
-        ) VALUES (?, 'direct', ?, ?, ?, ?)
-        """,
-        (conv_id, low_id, high_id, participant_a_id, now),
-    )
-    await db.commit()
+    try:
+        await db.execute(
+            """
+            INSERT INTO conversations (
+                id, kind, participant_low_id, participant_high_id,
+                created_by_participant_id, created_at
+            ) VALUES (?, 'direct', ?, ?, ?, ?)
+            """,
+            (conv_id, low_id, high_id, participant_a_id, now),
+        )
+        await db.commit()
+    except sqlite3.IntegrityError:
+        await db.rollback()
+        cur = await db.execute(
+            """
+            SELECT * FROM conversations
+            WHERE kind = 'direct' AND participant_low_id = ? AND participant_high_id = ?
+            """,
+            (low_id, high_id),
+        )
+        existing = await cur.fetchone()
+        if existing is not None:
+            participants = await list_participants(db, include_removed=True)
+            return _conversation_dict(existing, {p["id"]: p for p in participants}), False
+        raise
     cur = await db.execute("SELECT * FROM conversations WHERE id = ?", (conv_id,))
     participants = await list_participants(db, include_removed=True)
     return _conversation_dict(await cur.fetchone(), {p["id"]: p for p in participants}), True
@@ -578,9 +640,8 @@ async def create_or_rotate_signal(
         )
         after_id = int((await cur.fetchone())["max_id"])
 
-    clean_conv_ids = list(
-        dict.fromkeys(c.strip() for c in (conversation_ids or [GENERAL_CONVERSATION_ID]) if c.strip())
-    )
+    raw_conv_ids = [GENERAL_CONVERSATION_ID] if conversation_ids is None else conversation_ids
+    clean_conv_ids = list(dict.fromkeys(c.strip() for c in raw_conv_ids if c.strip()))
     signal_id = str(uuid.uuid4())
     secret = f"sig_{secrets.token_urlsafe(32)}"
     secret_hash = hash_secret(secret)
@@ -753,55 +814,63 @@ async def check_signal(
     participant_id = row["participant_id"]
     participant_role = normalize_role_value(row["participant_role"])
 
-    msg_rows = await db.execute_fetchall(
-        """
-        SELECT m.id, m.role, m.message_type, m.typed_kind, m.conversation_id,
-               m.sender_participant_id, m.priority, m.mentions_json, m.is_system_notice,
-               c.kind AS conv_kind, c.participant_low_id, c.participant_high_id
-        FROM messages m
-        LEFT JOIN conversations c ON c.id = COALESCE(m.conversation_id, 'general')
-        WHERE m.deleted_at IS NULL
-          AND m.id > ?
-        ORDER BY m.id ASC
-        LIMIT ?
-        """,
-        (after_id, SIGNAL_COUNT_PAGE_LIMIT + 1),
-    )
-
     pending = 0
     urgent = 0
     waking = 0
     more = False
     newest_id = after_id
-    for item in msg_rows:
-        if not _matches_subscription(
-            item,
-            recipient_participant_id=participant_id,
-            subscribed_conv_ids=conv_ids,
-            include_direct=include_direct,
-            conv_kind=item["conv_kind"] or "channel",
-            dm_low_id=item["participant_low_id"],
-            dm_high_id=item["participant_high_id"],
-        ):
-            continue
-        if item["sender_participant_id"] == participant_id:
-            continue
-        if pending >= SIGNAL_COUNT_PAGE_LIMIT:
-            more = True
+    scan_cursor = after_id
+    batch_size = max(SIGNAL_COUNT_PAGE_LIMIT + 1, 250)
+
+    while True:
+        msg_rows = await db.execute_fetchall(
+            """
+            SELECT m.id, m.role, m.message_type, m.typed_kind, m.conversation_id,
+                   m.sender_participant_id, m.priority, m.mentions_json, m.is_system_notice,
+                   c.kind AS conv_kind, c.participant_low_id, c.participant_high_id
+            FROM messages m
+            LEFT JOIN conversations c ON c.id = COALESCE(m.conversation_id, 'general')
+            WHERE m.deleted_at IS NULL
+              AND m.id > ?
+            ORDER BY m.id ASC
+            LIMIT ?
+            """,
+            (scan_cursor, batch_size),
+        )
+        if not msg_rows:
             break
-        pending += 1
-        newest_id = max(newest_id, int(item["id"]))
-        if (item["priority"] or "NORMAL").upper() == "URGENT":
-            urgent += 1
-        if compute_is_waking(
-            item,
-            recipient_participant_id=participant_id,
-            recipient_role=participant_role,
-            conv_kind=item["conv_kind"] or "channel",
-            dm_low_id=item["participant_low_id"],
-            dm_high_id=item["participant_high_id"],
-        ):
-            waking += 1
+        for item in msg_rows:
+            scan_cursor = int(item["id"])
+            if not _matches_subscription(
+                item,
+                recipient_participant_id=participant_id,
+                subscribed_conv_ids=conv_ids,
+                include_direct=include_direct,
+                conv_kind=item["conv_kind"] or "channel",
+                dm_low_id=item["participant_low_id"],
+                dm_high_id=item["participant_high_id"],
+            ):
+                continue
+            if item["sender_participant_id"] == participant_id:
+                continue
+            if pending >= SIGNAL_COUNT_PAGE_LIMIT:
+                more = True
+                break
+            pending += 1
+            newest_id = max(newest_id, int(item["id"]))
+            if (item["priority"] or "NORMAL").upper() == "URGENT":
+                urgent += 1
+            if compute_is_waking(
+                item,
+                recipient_participant_id=participant_id,
+                recipient_role=participant_role,
+                conv_kind=item["conv_kind"] or "channel",
+                dm_low_id=item["participant_low_id"],
+                dm_high_id=item["participant_high_id"],
+            ):
+                waking += 1
+        if more or len(msg_rows) < batch_size:
+            break
 
     await db.execute(
         "UPDATE participant_signals SET last_checked_at = ? WHERE id = ?",
@@ -832,12 +901,24 @@ async def ack_signal(
     bearer_secret: str,
     after_id: int,
 ) -> dict[str, Any]:
-    cur = await db.execute("SELECT * FROM participant_signals WHERE id = ?", (signal_id,))
+    cur = await db.execute(
+        """
+        SELECT s.*, p.removed_at AS participant_removed_at
+        FROM participant_signals s
+        JOIN participants p ON p.id = s.participant_id
+        WHERE s.id = ?
+        """,
+        (signal_id,),
+    )
     row = await cur.fetchone()
     if row is None:
         raise HubServiceError("E_HUB_SIGNAL_NOT_FOUND", "Signal link not found", status_code=404)
     if not secrets.compare_digest(hash_secret(bearer_secret), row["secret_hash"]):
         raise HubServiceError("E_HUB_SIGNAL_UNAUTHORIZED", "Invalid signal secret", status_code=401)
+    if float(row["expires_at"]) <= time.time():
+        raise HubServiceError("E_HUB_SIGNAL_EXPIRED", "Signal link expired", status_code=401)
+    if row["participant_removed_at"] is not None:
+        raise HubServiceError("E_HUB_PARTICIPANT_REMOVED", "Participant removed", status_code=403)
     new_after = max(int(row["after_id"]), max(0, int(after_id)))
     await db.execute(
         "UPDATE participant_signals SET after_id = ? WHERE id = ?",
@@ -886,72 +967,94 @@ async def fetch_updates_page(
         }
 
     subscribed = set(conversation_ids) if conversation_ids is not None else None
-    rows = await db.execute_fetchall(
-        """
-        SELECT m.*, c.kind AS _conv_kind, c.participant_low_id AS _dm_low, c.participant_high_id AS _dm_high
-        FROM messages m
-        LEFT JOIN conversations c ON c.id = COALESCE(m.conversation_id, 'general')
-        WHERE m.deleted_at IS NULL
-          AND m.id > ?
-        ORDER BY m.id ASC
-        LIMIT ?
-        """,
-        (effective_after, limit * 2 + 1),
-    )
-
     matched: list[dict[str, Any]] = []
     waking_count = 0
     urgent_count = 0
     has_more = False
     max_seen_id = effective_after
+    scan_cursor = effective_after
+    batch_size = max(limit * 2 + 1, 200)
 
-    for row in rows:
-        max_seen_id = max(max_seen_id, int(row["id"]))
-        if recipient_participant_id and row["sender_participant_id"] == recipient_participant_id:
-            continue
-        if not _matches_subscription(
-            row,
-            recipient_participant_id=recipient_participant_id,
-            subscribed_conv_ids=subscribed,
-            include_direct=include_direct,
-            conv_kind=row["_conv_kind"] or "channel",
-            dm_low_id=row["_dm_low"],
-            dm_high_id=row["_dm_high"],
-        ):
-            continue
-        is_waking = compute_is_waking(
-            row,
-            recipient_participant_id=recipient_participant_id,
-            recipient_role=recipient_role,
-            conv_kind=row["_conv_kind"] or "channel",
-            dm_low_id=row["_dm_low"],
-            dm_high_id=row["_dm_high"],
-        )
-        if waking_only and not is_waking:
-            continue
-        if len(matched) >= limit:
-            has_more = True
-            break
-        if is_waking:
-            waking_count += 1
-        if (row["priority"] or "NORMAL").upper() == "URGENT":
-            urgent_count += 1
-        msg_obj = message_row_converter(row)
-        msg_dict = msg_obj.model_dump(mode="json") if hasattr(msg_obj, "model_dump") else dict(msg_obj)
-        msg_dict["waking"] = is_waking
-        matched.append(msg_dict)
-
-    next_after = max_seen_id if rows else effective_after
-    if recipient_participant_id and next_after > effective_after:
-        await db.execute(
+    while True:
+        rows = await db.execute_fetchall(
             """
-            UPDATE participant_signals
-            SET after_id = MAX(after_id, ?)
-            WHERE participant_id = ?
+            SELECT m.*, c.kind AS _conv_kind, c.participant_low_id AS _dm_low, c.participant_high_id AS _dm_high
+            FROM messages m
+            LEFT JOIN conversations c ON c.id = COALESCE(m.conversation_id, 'general')
+            WHERE m.deleted_at IS NULL
+              AND m.id > ?
+            ORDER BY m.id ASC
+            LIMIT ?
             """,
-            (next_after, recipient_participant_id),
+            (scan_cursor, batch_size),
         )
-        await db.commit()
+        if not rows:
+            break
+        for row in rows:
+            row_id = int(row["id"])
+            scan_cursor = row_id
+            if recipient_participant_id and row["sender_participant_id"] == recipient_participant_id:
+                max_seen_id = max(max_seen_id, row_id)
+                continue
+            if not _matches_subscription(
+                row,
+                recipient_participant_id=recipient_participant_id,
+                subscribed_conv_ids=subscribed,
+                include_direct=include_direct,
+                conv_kind=row["_conv_kind"] or "channel",
+                dm_low_id=row["_dm_low"],
+                dm_high_id=row["_dm_high"],
+            ):
+                max_seen_id = max(max_seen_id, row_id)
+                continue
+            is_waking = compute_is_waking(
+                row,
+                recipient_participant_id=recipient_participant_id,
+                recipient_role=recipient_role,
+                conv_kind=row["_conv_kind"] or "channel",
+                dm_low_id=row["_dm_low"],
+                dm_high_id=row["_dm_high"],
+            )
+            if waking_only and not is_waking:
+                max_seen_id = max(max_seen_id, row_id)
+                continue
+            if len(matched) >= limit:
+                has_more = True
+                break
+            max_seen_id = max(max_seen_id, row_id)
+            if is_waking:
+                waking_count += 1
+            if (row["priority"] or "NORMAL").upper() == "URGENT":
+                urgent_count += 1
+            msg_obj = message_row_converter(row)
+            msg_dict = msg_obj.model_dump(mode="json") if hasattr(msg_obj, "model_dump") else dict(msg_obj)
+            msg_dict["waking"] = is_waking
+            matched.append(msg_dict)
+        if has_more or len(rows) < batch_size:
+            break
+
+    next_after = max_seen_id
+    if recipient_participant_id and next_after > effective_after and not waking_only:
+        sig_cur = await db.execute(
+            "SELECT conversation_ids_json, include_direct FROM participant_signals WHERE participant_id = ?",
+            (recipient_participant_id,),
+        )
+        sig_row = await sig_cur.fetchone()
+        if sig_row is not None:
+            sig_convs = set(json.loads(sig_row["conversation_ids_json"] or "[]"))
+            sig_include_direct = bool(sig_row["include_direct"])
+            covers_convs = subscribed is None or sig_convs.issubset(subscribed)
+            covers_direct = (not sig_include_direct) or include_direct
+            if covers_convs and covers_direct:
+                await db.execute(
+                    """
+                    UPDATE participant_signals
+                    SET after_id = MAX(after_id, ?)
+                    WHERE participant_id = ?
+                    """,
+                    (next_after, recipient_participant_id),
+                )
+                await db.commit()
 
     renames_rows = await db.execute_fetchall(
         """
@@ -1017,17 +1120,24 @@ async def search_messages_fts(
 
     params.append(max(1, min(limit, 200)))
     where_sql = " AND ".join(clauses)
-    rows = await db.execute_fetchall(
-        f"""
-        SELECT {select_cols}
-        FROM messages_fts
-        JOIN messages m ON m.id = messages_fts.rowid
-        WHERE {where_sql}
-        ORDER BY bm25(messages_fts), m.id DESC
-        LIMIT ?
-        """,
-        tuple(params),
-    )
+    try:
+        rows = await db.execute_fetchall(
+            f"""
+            SELECT {select_cols}
+            FROM messages_fts
+            JOIN messages m ON m.id = messages_fts.rowid
+            WHERE {where_sql}
+            ORDER BY bm25(messages_fts), m.id DESC
+            LIMIT ?
+            """,
+            tuple(params),
+        )
+    except sqlite3.OperationalError as exc:
+        raise HubServiceError(
+            "E_HUB_INVALID_SEARCH_QUERY",
+            "Search query could not be parsed by full-text search",
+            status_code=400,
+        ) from exc
     return [message_row_converter(row) for row in rows]
 
 

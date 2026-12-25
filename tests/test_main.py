@@ -1114,8 +1114,8 @@ async def test_status_advertises_bridge_typed_schema(client):
 async def test_cors_headers_present(client):
     response = await client.get("/healthz", headers={"Origin": "https://chatgpt.com"})
     assert response.status_code == 200
-    assert response.headers.get("access-control-allow-origin") == "https://chatgpt.com"
-    assert response.headers.get("access-control-allow-credentials") == "true"
+    assert response.headers.get("access-control-allow-origin") == "*"
+    assert response.headers.get("access-control-allow-credentials") != "true"
 
 
 async def test_prompts_endpoints_return_content(client):

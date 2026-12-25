@@ -41,8 +41,16 @@ export function loadState(filePath) {
 export function saveState(filePath, state) {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(state, null, 2) + "\n", { mode: 0o600 });
+  if (process.platform !== "win32") {
+    try {
+      fs.chmodSync(dir, 0o700);
+    } catch {
+      // ignore chmod failures on filesystems without POSIX permissions
+    }
+  }
+  const suffix = crypto.randomBytes(6).toString("hex");
+  const tmpPath = `${filePath}.${process.pid}.${suffix}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(state, null, 2) + "\n", { mode: 0o600, flag: "wx" });
   if (process.platform !== "win32") {
     try {
       fs.chmodSync(tmpPath, 0o600);
@@ -67,14 +75,50 @@ export function maxContinuationsFromEnv(env = process.env) {
   return Math.max(1, Math.min(MAX_ALLOWED_CONTINUATIONS, Math.floor(raw)));
 }
 
+const SIGNAL_PATH_RE = /^\/api\/signal\/[A-Za-z0-9_-]+$/;
+
 export function resolveSignalUrl(signalUrl, baseUrl = "http://localhost:8000") {
   const cleanUrl = String(signalUrl || "").trim();
-  if (!cleanUrl) return "";
-  if (cleanUrl.startsWith("http://") || cleanUrl.startsWith("https://")) {
-    return cleanUrl;
+  if (!cleanUrl || cleanUrl.startsWith("//")) return "";
+  let parsedBase;
+  try {
+    parsedBase = new URL(String(baseUrl || "http://localhost:8000"));
+  } catch {
+    return "";
   }
-  const origin = String(baseUrl || "http://localhost:8000").replace(/\/+$/, "");
-  return `${origin}${cleanUrl.startsWith("/") ? "" : "/"}${cleanUrl}`;
+  if (parsedBase.protocol !== "http:" && parsedBase.protocol !== "https:") return "";
+
+  let resolved;
+  try {
+    resolved = new URL(cleanUrl, parsedBase.origin);
+  } catch {
+    return "";
+  }
+  if (resolved.origin !== parsedBase.origin) return "";
+  if (!SIGNAL_PATH_RE.test(resolved.pathname) || resolved.search || resolved.hash) return "";
+  return resolved.toString();
+}
+
+export function normalizeHookEventName(rawName) {
+  const name = String(rawName || "").trim();
+  switch (name) {
+    case "SessionStart":
+    case "sessionStart":
+      return "SessionStart";
+    case "UserPromptSubmit":
+    case "beforeSubmitPrompt":
+    case "BeforeAgent":
+      return "UserPromptSubmit";
+    case "PostToolUse":
+    case "postToolUse":
+    case "AfterTool":
+      return "PostToolUse";
+    case "Stop":
+    case "stop":
+      return "Stop";
+    default:
+      return name;
+  }
 }
 
 function tryParseJson(value) {
@@ -89,7 +133,9 @@ function tryParseJson(value) {
 
 export function extractSignalFromToolResult(toolName, toolResponse) {
   if (!toolName || !String(toolName).endsWith("create_signal")) return null;
-  let obj = tryParseJson(toolResponse);
+  const rawObj = tryParseJson(toolResponse);
+  if (rawObj && rawObj.isError === true) return null;
+  let obj = rawObj;
   if (obj && obj.structuredContent && typeof obj.structuredContent === "object") {
     obj = obj.structuredContent;
   } else if (obj && Array.isArray(obj.content)) {
@@ -153,10 +199,13 @@ export function formatIdleNotice(counts) {
 }
 
 async function fetchSignalCounts(state, timeoutMs, fetchImpl) {
+  const fullUrl = resolveSignalUrl(state.url, state.baseUrl);
+  if (!fullUrl) {
+    return { expired: true, status: 400 };
+  }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const fullUrl = resolveSignalUrl(state.url, state.baseUrl);
     const res = await fetchImpl(fullUrl, {
       method: "GET",
       headers: {
@@ -191,14 +240,29 @@ export async function handleHookEvent(event, deps = {}) {
   const env = deps.env || process.env;
   const now = typeof deps.now === "function" ? deps.now() : Date.now();
   const fetchImpl = deps.fetch || globalThis.fetch;
-  const stateFile = deps.statePath || statePathFor(event.sessionId || event.session_id || "default", env);
-  const saveFn = deps.save || ((s) => saveState(stateFile, s));
+  const sessionKey = deps.sessionId || event.sessionId || event.session_id || "default";
+  const stateFile = deps.statePath || statePathFor(sessionKey, env);
+  const rawSaveFn = deps.save || ((s) => saveState(stateFile, s));
+  const saveFn = (s) => {
+    try {
+      rawSaveFn(s);
+    } catch {
+      // Fail-open: never throw or drop hook notifications on state-write errors
+    }
+  };
   const loadFn = deps.load || (() => loadState(stateFile));
   const forgetFn = deps.forget || (() => forgetState(stateFile));
 
-  const eventName = event.hookEventName || event.hook_event_name || "";
+  const rawEventName = event.hookEventName || event.hook_event_name || "";
+  const eventName = normalizeHookEventName(rawEventName);
   const toolName = event.toolName || event.tool_name || "";
-  const toolResponse = event.toolResponse ?? event.tool_response ?? event.toolOutput ?? event.tool_output;
+  const toolResponse =
+    event.toolResponse ??
+    event.tool_response ??
+    event.toolResult ??
+    event.tool_result ??
+    event.toolOutput ??
+    event.tool_output;
   const baseUrl = event.baseUrl || env.BRIDGE_URL || "http://localhost:8000";
 
   let state = loadFn();
@@ -206,6 +270,9 @@ export async function handleHookEvent(event, deps = {}) {
   if (eventName === "PostToolUse") {
     const extracted = extractSignalFromToolResult(toolName, toolResponse);
     if (extracted) {
+      if (!resolveSignalUrl(extracted.url, baseUrl)) {
+        return {};
+      }
       const nextState = {
         ...extracted,
         baseUrl,
@@ -220,6 +287,10 @@ export async function handleHookEvent(event, deps = {}) {
       };
     }
     if (isRevokeSignalTool(toolName)) {
+      const parsedResp = tryParseJson(toolResponse);
+      if (parsedResp && parsedResp.isError === true) {
+        return {};
+      }
       forgetFn();
       return { context: "ForgeLoopBridge: signal link removed for this session." };
     }
@@ -237,6 +308,7 @@ export async function handleHookEvent(event, deps = {}) {
 
   if (state.expiresAt && state.expiresAt * 1000 <= now) {
     forgetFn();
+    if (eventName === "Stop") return {};
     return {
       context:
         "ForgeLoopBridge: signal link expired. Call create_signal to restore hook notifications.",

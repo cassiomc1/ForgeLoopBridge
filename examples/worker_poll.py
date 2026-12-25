@@ -151,14 +151,24 @@ def save_cursor_state(
     """Persist ``(cursor, generation)`` atomically with owner-only (0600) permissions."""
     path = Path(cursor_file)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.parent / f".{path.name}.{os.getpid()}.tmp"
-    payload = {"cursor": max(0, int(cursor)), "generation": generation, "updated_at": time.time()}
-    tmp_path.write_text(json.dumps(payload) + "\n", encoding="utf-8")
+    tmp_path = path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+    payload = json.dumps({"cursor": max(0, int(cursor)), "generation": generation, "updated_at": time.time()}) + "\n"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     try:
-        os.chmod(tmp_path, 0o600)
-    except OSError:
-        pass
-    os.replace(tmp_path, path)
+        fd = os.open(tmp_path, flags, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+        try:
+            os.chmod(tmp_path, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def register_worker_participant(
@@ -176,6 +186,7 @@ def register_worker_participant(
             "role": "agent",
             "kind": "agent",
             "agent_type": "worker-poll",
+            "request_key": f"worker-poll:{name.strip().lower()}",
             "issue_token": False,
         },
         headers=hdrs,
@@ -236,14 +247,17 @@ def iter_sse_messages(
     ticket_resp = requests.post(f"{base_url}/api/stream-ticket", headers=hdrs, timeout=10)
     ticket_resp.raise_for_status()
     ticket = ticket_resp.json()["ticket"]
+    deadline = time.monotonic() + max(1.0, float(timeout))
     with requests.get(
         f"{base_url}/api/stream",
         params={"ticket": ticket},
         stream=True,
-        timeout=timeout,
+        timeout=(10.0, min(20.0, max(1.0, float(timeout)))),
     ) as stream_resp:
         stream_resp.raise_for_status()
         for raw_line in stream_resp.iter_lines(decode_unicode=True):
+            if time.monotonic() >= deadline:
+                return
             if not raw_line or raw_line.startswith(":") or raw_line.startswith("id:"):
                 continue
             if raw_line.startswith("data:"):
@@ -251,6 +265,7 @@ def iter_sse_messages(
                 if payload:
                     try:
                         yield json.loads(payload)
+                        deadline = time.monotonic() + max(1.0, float(timeout))
                     except json.JSONDecodeError:
                         continue
 
@@ -265,6 +280,9 @@ def post_execution_report(
     payload: dict[str, Any] | None = None,
     bridge_url: str = DEFAULT_BRIDGE_URL,
     headers: dict[str, str] | None = None,
+    *,
+    conversation_id: str | None = None,
+    participant_id: str | None = None,
 ) -> dict[str, Any]:
     """Post an execution report from the agent back to the master."""
     hdrs = headers if headers is not None else get_auth_headers()
@@ -278,6 +296,10 @@ def post_execution_report(
         "message_key": key,
         "reply_to_id": reply_to_id,
     }
+    if conversation_id:
+        body["conversation_id"] = conversation_id
+    if participant_id:
+        body["participant_id"] = participant_id
     if payload:
         body["payload"] = payload
 
@@ -320,7 +342,7 @@ def post_execution_report(
 
 def is_master_order(msg: dict[str, Any]) -> bool:
     """Check if message is an actionable order from the master."""
-    role = msg.get("role", "").lower()
+    role = (msg.get("role") or "").lower()
     if role not in ("master", "engineer"):
         return False
     message_type = (msg.get("message_type") or "").upper()
@@ -341,6 +363,8 @@ def is_master_order(msg: dict[str, Any]) -> bool:
 def execute_order(
     msg: dict[str, Any], bridge_url: str, headers: dict[str, str],
     executor: Callable[[dict[str, Any]], str] | None = None,
+    *,
+    participant_id: str | None = None,
 ) -> None:
     """Dispatch to a configured executor; report BLOCKED when none is configured.
 
@@ -349,8 +373,15 @@ def execute_order(
     """
     order_id = msg.get("order_id") or msg.get("task_id")
     msg_id = msg["id"]
+    conv_id = msg.get("conversation_id")
     content = msg.get("content", "")
     logger.info("Received order #%s (order_id: %s): %s", msg_id, order_id, content[:60])
+
+    extra_kwargs: dict[str, Any] = {}
+    if conv_id:
+        extra_kwargs["conversation_id"] = conv_id
+    if participant_id:
+        extra_kwargs["participant_id"] = participant_id
 
     if executor is None:
         status = "BLOCKED"
@@ -360,6 +391,7 @@ def execute_order(
             content=f"Started execution of order #{msg_id} ({order_id or 'general'}): {content[:100]}",
             order_id=order_id, status="RUNNING", reply_to_id=msg_id,
             message_key=f"agent-order-{msg_id}-running", bridge_url=bridge_url, headers=headers,
+            **extra_kwargs,
         )
         report = executor(msg)
         if not isinstance(report, str) or not report.strip():
@@ -375,6 +407,7 @@ def execute_order(
         message_key=f"agent-order-{msg_id}-{status.lower()}",
         bridge_url=bridge_url,
         headers=headers,
+        **extra_kwargs,
     )
 
     # 4. Standardized Self-Improvement Record
@@ -440,10 +473,15 @@ def run_worker_loop(
         raise ValueError("Unsupported worker transport")
     if max_idle_polls < 1 or not math.isfinite(poll_interval) or poll_interval < 0:
         raise ValueError("max_idle_polls must be positive and poll_interval finite and non-negative")
+    if not math.isfinite(wait_seconds) or wait_seconds < 0:
+        raise ValueError("wait_seconds must be finite and non-negative")
 
+    worker_participant_id: str | None = None
     if participant_name:
         try:
-            register_worker_participant(participant_name, bridge_url=bridge_url, headers=headers)
+            reg_info = register_worker_participant(participant_name, bridge_url=bridge_url, headers=headers)
+            if isinstance(reg_info, dict) and isinstance(reg_info.get("participant"), dict):
+                worker_participant_id = reg_info["participant"].get("id")
         except Exception as exc:
             logger.warning("Participant auto-registration failed (continuing): %s", exc)
 
@@ -472,6 +510,12 @@ def run_worker_loop(
         logger.error("Could not initialize worker cursor/backlog: %s", exc)
         return 1
 
+    if backlog is not None and conversation_id is not None:
+        backlog = [
+            order for order in backlog
+            if (order.get("conversation_id") or "general") == conversation_id
+        ]
+
     idle_count = 0
     failure_count = 0
     orders_processed = 0
@@ -492,106 +536,146 @@ def run_worker_loop(
             kwargs["generation"] = generation
         return fetch_messages(cursor, **kwargs)
 
+    def _close_sse(it: Iterator[dict[str, Any]] | None) -> None:
+        if it is not None and hasattr(it, "close"):
+            try:
+                it.close()
+            except Exception:
+                pass
+
     sse_iter: Iterator[dict[str, Any]] | None = None
 
-    while True:
-        is_bootstrap = backlog is not None
-        try:
-            if is_bootstrap:
-                messages = backlog
-            elif transport == "sse":
-                if sse_iter is None:
-                    catchup = _fetch_next()
-                    if catchup:
-                        messages = catchup
+    try:
+        while True:
+            is_bootstrap = backlog is not None
+            try:
+                if is_bootstrap:
+                    messages = backlog
+                elif transport == "sse":
+                    if sse_iter is None:
+                        catchup = _fetch_next()
+                        if catchup:
+                            messages = catchup
+                        else:
+                            sse_iter = iter_sse_messages(bridge_url, headers, timeout=max(15.0, wait_seconds))
+                            try:
+                                event_msg = next(sse_iter)
+                                matches_conv = (
+                                    conversation_id is None
+                                    or (event_msg.get("conversation_id") or "general") == conversation_id
+                                )
+                                messages = [event_msg] if (matches_conv and event_msg.get("id", 0) > cursor) else []
+                            except StopIteration:
+                                _close_sse(sse_iter)
+                                sse_iter = None
+                                messages = []
                     else:
-                        sse_iter = iter_sse_messages(bridge_url, headers, timeout=max(15.0, wait_seconds))
                         try:
                             event_msg = next(sse_iter)
-                            messages = [event_msg] if event_msg.get("id", 0) > cursor else []
+                            matches_conv = (
+                                conversation_id is None
+                                or (event_msg.get("conversation_id") or "general") == conversation_id
+                            )
+                            messages = [event_msg] if (matches_conv and event_msg.get("id", 0) > cursor) else []
                         except StopIteration:
+                            _close_sse(sse_iter)
                             sse_iter = None
-                            messages = []
+                            messages = _fetch_next()
                 else:
-                    try:
-                        event_msg = next(sse_iter)
-                        messages = [event_msg] if event_msg.get("id", 0) > cursor else []
-                    except StopIteration:
-                        sse_iter = None
-                        messages = _fetch_next()
-            else:
-                messages = _fetch_next()
-        except GenerationMismatchError as exc:
-            logger.warning("Server database generation changed; resetting cursor from %d to 0", cursor)
-            cursor = 0
-            generation = exc.current_generation
-            _persist_cursor()
-            sse_iter = None
-            continue
-        except Exception as exc:
-            sse_iter = None
-            logger.error("Error polling bridge: %s", exc)
-            failure_count += 1
-            if run_mode == "once" or (run_mode == "bounded" and failure_count >= max_idle_polls):
-                return 1
-            time.sleep(poll_interval)
-            continue
-
-        cycle_processed = 0
-        reporting_failed = False
-        for index, message in enumerate(messages):
-            message_id = message["id"]
-            if message_id in bootstrap_handled:
-                bootstrap_handled.discard(message_id)
-            elif is_master_order(message):
-                try:
-                    execute_order(message, bridge_url=bridge_url, headers=headers, executor=executor)
-                    orders_processed += 1
-                    cycle_processed += 1
-                except Exception as exc:
-                    had_failure = True
-                    logger.error("Failed to execute order %s: %s", message_id, exc)
-                    try:
-                        post_execution_report(
-                            content=f"Error executing order {message_id}: {exc}",
-                            order_id=message.get("order_id") or message.get("task_id"),
-                            status="FAILED", reply_to_id=message_id,
-                            bridge_url=bridge_url, headers=headers,
-                        )
-                    except Exception as report_exc:
-                        logger.error("Could not report failure for order %s: %s", message_id, report_exc)
-                        reporting_failed = True
-                        if is_bootstrap:
-                            backlog = messages[index:]
-                        break
-                if is_bootstrap and message_id > cursor:
-                    bootstrap_handled.add(message_id)
-            if not is_bootstrap:
-                # Advance only after dispatch or a failure report was accepted.
-                cursor = max(cursor, message_id)
+                    messages = _fetch_next()
+            except GenerationMismatchError as exc:
+                logger.warning("Server database generation changed; resetting cursor from %d to 0", cursor)
+                cursor = 0
+                generation = exc.current_generation
                 _persist_cursor()
+                _close_sse(sse_iter)
+                sse_iter = None
+                continue
+            except Exception as exc:
+                _close_sse(sse_iter)
+                sse_iter = None
+                logger.error("Error polling bridge: %s", exc)
+                failure_count += 1
+                if run_mode == "once" or (run_mode == "bounded" and failure_count >= max_idle_polls):
+                    return 1
+                time.sleep(poll_interval)
+                continue
 
-        if reporting_failed:
-            failure_count += 1
-            if run_mode == "once" or (run_mode == "bounded" and failure_count >= max_idle_polls):
-                return 1
+            cycle_processed = 0
+            reporting_failed = False
+            for index, message in enumerate(messages):
+                message_id = message["id"]
+                if message_id in bootstrap_handled:
+                    bootstrap_handled.discard(message_id)
+                elif is_master_order(message):
+                    try:
+                        if worker_participant_id:
+                            execute_order(
+                                message,
+                                bridge_url=bridge_url,
+                                headers=headers,
+                                executor=executor,
+                                participant_id=worker_participant_id,
+                            )
+                        else:
+                            execute_order(message, bridge_url=bridge_url, headers=headers, executor=executor)
+                        orders_processed += 1
+                        cycle_processed += 1
+                    except Exception as exc:
+                        had_failure = True
+                        logger.error("Failed to execute order %s: %s", message_id, exc)
+                        fail_kwargs: dict[str, Any] = {}
+                        if message.get("conversation_id"):
+                            fail_kwargs["conversation_id"] = message["conversation_id"]
+                        if worker_participant_id:
+                            fail_kwargs["participant_id"] = worker_participant_id
+                        try:
+                            post_execution_report(
+                                content=f"Error executing order {message_id}: {exc}",
+                                order_id=message.get("order_id") or message.get("task_id"),
+                                status="FAILED",
+                                reply_to_id=message_id,
+                                message_key=f"agent-order-{message_id}-failed",
+                                bridge_url=bridge_url,
+                                headers=headers,
+                                **fail_kwargs,
+                            )
+                        except Exception as report_exc:
+                            logger.error("Could not report failure for order %s: %s", message_id, report_exc)
+                            reporting_failed = True
+                            if is_bootstrap:
+                                backlog = messages[index:]
+                            break
+                    if is_bootstrap and message_id > cursor:
+                        bootstrap_handled.add(message_id)
+                if not is_bootstrap:
+                    # Advance only after dispatch or a failure report was accepted.
+                    cursor = max(cursor, message_id)
+                    _persist_cursor()
+
+            if reporting_failed:
+                failure_count += 1
+                if run_mode == "once" or (run_mode == "bounded" and failure_count >= max_idle_polls):
+                    return 1
+                time.sleep(poll_interval)
+                continue
+
+            backlog = None
+            failure_count = 0
+            idle_count = 0 if cycle_processed else idle_count + 1
+            if run_mode == "once":
+                logger.info("Run mode 'once' finished (%d orders dispatched)", orders_processed)
+                return int(had_failure)
+            if run_mode == "bounded" and idle_count >= max_idle_polls:
+                logger.info("Run mode 'bounded' finished (%d orders dispatched)", orders_processed)
+                return int(had_failure)
+            if not is_bootstrap and len(messages) >= 100:
+                continue
+            if transport in {"long-poll", "sse"} and messages:
+                continue
             time.sleep(poll_interval)
-            continue
-
-        backlog = None
-        failure_count = 0
-        idle_count = 0 if cycle_processed else idle_count + 1
-        if run_mode == "once":
-            logger.info("Run mode 'once' finished (%d orders dispatched)", orders_processed)
-            return int(had_failure)
-        if run_mode == "bounded" and idle_count >= max_idle_polls:
-            logger.info("Run mode 'bounded' finished (%d orders dispatched)", orders_processed)
-            return int(had_failure)
-        if not is_bootstrap and len(messages) >= 100:
-            continue
-        if transport == "long-poll" and messages:
-            continue
-        time.sleep(poll_interval)
+    finally:
+        _close_sse(sse_iter)
 
 
 def main() -> int:

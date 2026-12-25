@@ -81,18 +81,22 @@ def parse_typed_envelope(raw: Any) -> TypedEnvelopeV1:
     except ValidationError as exc:
         errors = exc.errors()
         locations = {tuple(error.get("loc", ())) for error in errors}
-        message = str(exc)
         if any(location and location[0] == "canonical_refs" for location in locations):
             raise BridgeProtocolError(
                 E_BRIDGE_CANONICAL_REF_INVALID,
                 "typed canonical references are invalid",
             ) from exc
-        if "envelope.kind must match payload.kind" in message:
+        model_level_msgs = [
+            str(error.get("msg", ""))
+            for error in errors
+            if tuple(error.get("loc", ())) == ()
+        ]
+        if any("envelope.kind must match payload.kind" in m for m in model_level_msgs):
             raise BridgeProtocolError(
                 E_BRIDGE_TYPED_KIND_MISMATCH,
                 "typed envelope kind must match the payload kind",
             ) from exc
-        if "correlation_id is required" in message:
+        if any("correlation_id is required" in m for m in model_level_msgs):
             raise BridgeProtocolError(
                 E_BRIDGE_CORRELATION_MISMATCH,
                 "decision messages require correlation_id",
@@ -125,6 +129,8 @@ def validate_reply_relationship(
     role: str,
     target: dict[str, Any] | None,
     target_typed: TypedEnvelopeV1 | None,
+    *,
+    conversation_id: str | None = None,
 ) -> None:
     """Validate transport-level reply linkage."""
     if envelope.reply_to_id is None:
@@ -140,8 +146,24 @@ def validate_reply_relationship(
             E_BRIDGE_REPLY_NOT_FOUND,
             f"reply target {envelope.reply_to_id} was not found",
         )
+    target_deleted = target.get("deleted_at") if hasattr(target, "get") else None
+    if target_deleted is not None:
+        raise BridgeProtocolError(
+            E_BRIDGE_REPLY_NOT_FOUND,
+            f"reply target {envelope.reply_to_id} was not found",
+        )
+    if conversation_id is not None:
+        target_conv = (
+            (target.get("conversation_id") if hasattr(target, "get") else target["conversation_id"])
+            or "general"
+        )
+        if target_conv != conversation_id:
+            raise BridgeProtocolError(
+                E_BRIDGE_REPLY_NOT_FOUND,
+                f"reply target {envelope.reply_to_id} was not found in this conversation",
+            )
     target_role = target.get("role") if hasattr(target, "get") else target["role"]
-    if _role_category(target_role) == _role_category(role):
+    if not isinstance(target_role, str) or _role_category(target_role) == _role_category(role):
         raise BridgeProtocolError(
             E_BRIDGE_REPLY_ROLE_INVALID,
             "typed replies must target a message authored by the opposite role",

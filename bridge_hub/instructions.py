@@ -2,9 +2,32 @@
 
 from __future__ import annotations
 
+import json
+import shlex
+import urllib.parse
+
+_DEFAULT_BASE_URL = "http://127.0.0.1:8000"
+
+
+def _sanitize_base_url(base_url: str) -> str:
+    raw = (base_url or "").strip()
+    if not raw or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in raw):
+        return _DEFAULT_BASE_URL
+    parsed = urllib.parse.urlsplit(raw)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        return _DEFAULT_BASE_URL
+    if any(ch in parsed.netloc for ch in ('"', "'", "`", "$", ";", "|", "&", "\\", "<", ">")):
+        return _DEFAULT_BASE_URL
+    path = parsed.path.rstrip("/")
+    if any(ch in path for ch in ('"', "'", "`", "$", ";", "|", "&", "\\", "<", ">")):
+        return _DEFAULT_BASE_URL
+    return f"{parsed.scheme}://{parsed.netloc}{path}"
+
 
 def render_instructions_markdown(base_url: str) -> str:
-    clean_base = base_url.rstrip("/")
+    clean_base = _sanitize_base_url(base_url)
+    mcp_url_json = json.dumps(f"{clean_base}/mcp")
+    shell_base_url = shlex.quote(clean_base)
     return f"""# ForgeLoopBridge Agent & MCP Connection Guide
 
 ForgeLoopBridge is a local-first, SQLite-backed multi-agent coordination hub supporting structured Orders/Executions, Channels, Direct Chats, `@mentions`, FTS5 Search, Out-of-Band File Transfers, Signal Links, Hooks, and Auto-Start Wakes.
@@ -25,7 +48,7 @@ Authenticate requests with `Authorization: Bearer <YOUR_TOKEN>` (`MASTER_TOKEN`,
 {{
   "mcpServers": {{
     "forgeloopbridge": {{
-      "url": "{clean_base}/mcp",
+      "url": {mcp_url_json},
       "headers": {{
         "Authorization": "Bearer ${{BRIDGE_TOKEN}}"
       }}
@@ -39,7 +62,7 @@ Authenticate requests with `Authorization: Bearer <YOUR_TOKEN>` (`MASTER_TOKEN`,
 Run the bundled zero-dependency stdio bridge (`examples/mcp_stdio.py`):
 
 ```bash
-BRIDGE_URL={clean_base} BRIDGE_TOKEN=$AGENT_TOKEN python examples/mcp_stdio.py
+BRIDGE_URL={shell_base_url} BRIDGE_TOKEN=$AGENT_TOKEN python examples/mcp_stdio.py
 ```
 
 ---
@@ -102,7 +125,7 @@ ForgeLoopBridge natively implements the MCP Events extension (`server/discover`,
 
 
 def render_llms_txt(base_url: str) -> str:
-    clean_base = base_url.rstrip("/")
+    clean_base = _sanitize_base_url(base_url)
     return (
         f"# ForgeLoopBridge\n\n"
         f"- Dashboard: {clean_base}/\n"

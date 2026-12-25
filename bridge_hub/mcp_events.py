@@ -14,9 +14,11 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import http.client
 import json
 import logging
 import secrets
+import ssl
 import time
 import urllib.error
 import urllib.parse
@@ -267,7 +269,16 @@ def derive_subscription_id(
     event_name: str,
     arguments: dict[str, Any],
 ) -> str:
-    canonical_args = json.dumps(arguments, sort_keys=True, separators=(",", ":"))
+    norm_args: dict[str, Any] = {}
+    for key, val in arguments.items():
+        if key == "conversation_ids" and isinstance(val, list):
+            norm_args[key] = sorted(dict.fromkeys(val))
+        elif key == "include_direct" and val is True:
+            # Normalize default include_direct=True identically to omitted
+            continue
+        else:
+            norm_args[key] = val
+    canonical_args = json.dumps(norm_args, sort_keys=True, separators=(",", ":"))
     material = f"{principal_key}\n{callback_url}\n{event_name}\n{canonical_args}".encode()
     digest = hashlib.sha256(material).hexdigest()[:16]
     return f"sub_{digest}"
@@ -431,7 +442,14 @@ async def authorize_event_subscription(
                 f"Participant '{effective_pid}' has been removed",
                 data={"reason": "participant_removed"},
             )
-        effective_role = normalize_role_value(part["role"])
+        part_role = normalize_role_value(part["role"])
+        if auth_role != "master" and part_role != auth_role:
+            raise MCPEventsError(
+                ERR_FORBIDDEN,
+                "Cannot subscribe on behalf of a participant with a different role",
+                data={"reason": "role_mismatch"},
+            )
+        effective_role = part_role
     return effective_pid, effective_role
 
 
@@ -466,9 +484,12 @@ async def resolve_cursor_and_events(
     # 1. Null cursor means "start from now" (no historical replay)
     initial_watermark = max(head_id, pruned_through_id)
     if cursor is None:
+        start_cursor = format_checkpoint(current_gen, initial_watermark)
         return {
             "events": [],
-            "cursor": format_checkpoint(current_gen, initial_watermark),
+            "cursor": start_cursor,
+            "start_cursor": start_cursor,
+            "start_after_id": initial_watermark,
             "after_id": initial_watermark,
             "truncated": False,
             "hasMore": False,
@@ -485,11 +506,14 @@ async def resolve_cursor_and_events(
     truncated = False
     effective_after = cursor_after_id
 
-    # 3. Generation mismatch -> reset to current head with truncated=True
-    if cursor_gen is not None and cursor_gen != current_gen:
+    # 3. Generation mismatch or future cursor -> reset to current head with truncated=True
+    if (cursor_gen is not None and cursor_gen != current_gen) or effective_after > initial_watermark:
+        reset_cursor = format_checkpoint(current_gen, initial_watermark)
         return {
             "events": [],
-            "cursor": format_checkpoint(current_gen, initial_watermark),
+            "cursor": reset_cursor,
+            "start_cursor": reset_cursor,
+            "start_after_id": initial_watermark,
             "after_id": initial_watermark,
             "truncated": True,
             "hasMore": False,
@@ -513,6 +537,9 @@ async def resolve_cursor_and_events(
             truncated = True
             effective_after = floor_id
 
+    start_after_id = effective_after
+    start_cursor = format_checkpoint(current_gen, start_after_id)
+
     clamped_max = max(1, min(int(max_events), MAX_EVENTS_CAP))
     subscribed_convs = set(arguments["conversation_ids"]) if "conversation_ids" in arguments else None
     include_direct = bool(arguments.get("include_direct", True))
@@ -523,16 +550,31 @@ async def resolve_cursor_and_events(
     has_more = False
     watermark_id = effective_after
 
+    sql_clauses = ["m.deleted_at IS NULL", "m.id > ?", "m.id <= ?"]
+    sql_params: list[Any] = [effective_after, head_id]
+    if priority_filter:
+        sql_clauses.append("UPPER(COALESCE(m.priority, 'NORMAL')) = ?")
+        sql_params.append(priority_filter)
+    if order_id_filter:
+        sql_clauses.append("(m.order_id = ? OR m.task_id = ?)")
+        sql_params.extend([order_id_filter, order_id_filter])
+    if event_name == "bridge.transfer.offered":
+        sql_clauses.append("m.transfer_id IS NOT NULL")
+    elif event_name == "bridge.order.pending":
+        sql_clauses.append("LOWER(m.role) IN ('master', 'engineer')")
+    elif event_name == "bridge.execution.reported":
+        sql_clauses.append("LOWER(m.role) IN ('agent', 'worker')")
+
+    where_sql = " AND ".join(sql_clauses)
     async with db.execute(
-        """
+        f"""
         SELECT m.*, c.kind AS _conv_kind, c.participant_low_id AS _dm_low, c.participant_high_id AS _dm_high
         FROM messages m
         LEFT JOIN conversations c ON c.id = COALESCE(m.conversation_id, 'general')
-        WHERE m.deleted_at IS NULL
-          AND m.id > ? AND m.id <= ?
+        WHERE {where_sql}
         ORDER BY m.id ASC
         """,
-        (effective_after, head_id),
+        tuple(sql_params),
     ) as message_cursor:
         while not has_more:
             rows = await message_cursor.fetchmany(clamped_max * 4 + 1)
@@ -574,6 +616,8 @@ async def resolve_cursor_and_events(
     return {
         "events": occurrences,
         "cursor": format_checkpoint(current_gen, watermark_id),
+        "start_cursor": start_cursor,
+        "start_after_id": start_after_id,
         "after_id": watermark_id,
         "truncated": truncated,
         "hasMore": has_more,
@@ -688,14 +732,15 @@ async def stream_events_sse(
     def _sse_frame(obj: dict[str, Any]) -> str:
         return f"data: {json.dumps(obj, ensure_ascii=False, separators=(',', ':'))}\n\n"
 
-    # 1. Confirm subscription with notifications/events/active
-    current_cursor = initial["cursor"]
+    # 1. Confirm subscription with notifications/events/active (using pre-delivery cursor if events follow)
+    active_cursor = initial["start_cursor"] if initial["events"] else initial["cursor"]
+    current_cursor = active_cursor
     yield _sse_frame(
         {
             "jsonrpc": "2.0",
             "method": "notifications/events/active",
             "params": {
-                "cursor": current_cursor,
+                "cursor": active_cursor,
                 "truncated": initial["truncated"],
                 "heartbeatMs": granted_hb_ms,
                 "_meta": sub_meta,
@@ -729,14 +774,19 @@ async def stream_events_sse(
     current_cursor = initial["cursor"]
     has_more = initial["hasMore"]
     hb_seconds = granted_hb_ms / 1000.0
+    last_frame_at = time.monotonic()
+    last_seq = notifier.version
     while True:
         if request is not None and hasattr(request, "is_disconnected") and await request.is_disconnected():
             break
 
-        notified = has_more or await notifier.wait_for_message(hb_seconds, request=request)
+        if not has_more:
+            remaining_hb = max(0.05, hb_seconds - (time.monotonic() - last_frame_at))
+            await notifier.wait_for_message(remaining_hb, request=request, since_version=last_seq)
         if request is not None and hasattr(request, "is_disconnected") and await request.is_disconnected():
             break
 
+        last_seq = notifier.version
         async with connect_db() as db:
             try:
                 effective_pid, effective_role = await authorize_event_subscription(db, auth, arguments)
@@ -772,13 +822,15 @@ async def stream_events_sse(
             )
 
         if batch["truncated"]:
-            current_cursor = batch["cursor"]
+            trunc_cursor = batch["start_cursor"] if batch["events"] else batch["cursor"]
+            current_cursor = trunc_cursor
+            last_frame_at = time.monotonic()
             yield _sse_frame(
                 {
                     "jsonrpc": "2.0",
                     "method": "notifications/events/active",
                     "params": {
-                        "cursor": current_cursor,
+                        "cursor": trunc_cursor,
                         "truncated": True,
                         "heartbeatMs": granted_hb_ms,
                         "_meta": sub_meta,
@@ -791,6 +843,7 @@ async def stream_events_sse(
                 current_cursor = occ.get("cursor") or batch["cursor"]
                 params_obj = dict(occ)
                 params_obj["_meta"] = sub_meta
+                last_frame_at = time.monotonic()
                 yield _sse_frame(
                     {
                         "jsonrpc": "2.0",
@@ -808,8 +861,9 @@ async def stream_events_sse(
                         }
                     )
                     return
-        elif not notified:
+        elif (time.monotonic() - last_frame_at) >= hb_seconds:
             current_cursor = batch["cursor"]
+            last_frame_at = time.monotonic()
             yield _sse_frame(
                 {
                     "jsonrpc": "2.0",
@@ -842,8 +896,11 @@ def _post_mcp_webhook_sync(
     allow_private: bool = False,
 ) -> tuple[int, str, bytes]:
     """Perform SSRF-validated, redirect-disabled, Standard-Webhooks-signed HTTP POST."""
+    parsed = urllib.parse.urlparse(url.strip())
+    if parsed.scheme != "https":
+        return 0, "connection_refused", b"MCP webhooks require https://"
     try:
-        _validate_wake_url(url, allow_private=allow_private)
+        safe_url = _validate_wake_url(url, allow_private=allow_private, require_dns=not allow_private)
     except HubServiceError as exc:
         return 0, "connection_refused", str(exc).encode("utf-8")
 
@@ -861,8 +918,11 @@ def _post_mcp_webhook_sync(
             secondary_secret=secondary_secret,
         )
     )
-    req = urllib.request.Request(url, data=body_bytes, headers=headers, method="POST")
-    opener = urllib.request.build_opener(_NoRedirectHandler)
+    req = urllib.request.Request(safe_url, data=body_bytes, headers=headers, method="POST")
+    handlers: list[Any] = [_NoRedirectHandler()]
+    if not allow_private:
+        handlers.append(urllib.request.ProxyHandler({}))
+    opener = urllib.request.build_opener(*handlers)
     try:
         with opener.open(req, timeout=timeout) as resp:
             resp_bytes = resp.read(16384)
@@ -872,6 +932,12 @@ def _post_mcp_webhook_sync(
             return status, ("http_4xx" if 400 <= status < 500 else "http_5xx"), resp_bytes
     except urllib.error.HTTPError as exc:
         status = int(exc.code)
+        try:
+            exc.close()
+        except Exception:
+            pass
+        if 300 <= status < 400:
+            return status, "http_3xx", b""
         cat = "http_4xx" if 400 <= status < 500 else "http_5xx"
         return status, cat, b""
     except urllib.error.URLError as exc:
@@ -881,8 +947,12 @@ def _post_mcp_webhook_sync(
         if "timeout" in reason_name:
             return 0, "timeout", b""
         return 0, "connection_refused", b""
+    except ssl.SSLError:
+        return 0, "tls_error", b""
     except TimeoutError:
         return 0, "timeout", b""
+    except (http.client.HTTPException, OSError):
+        return 0, "connection_refused", b""
 
 
 async def _default_mcp_webhook_sender(
@@ -928,7 +998,10 @@ class MCPEventWebhookManager:
         self._timeout = timeout_seconds or (lambda: 5.0)
         self._transport: WebhookTransport = transport or _default_mcp_webhook_sender
         self._verified_endpoints: dict[tuple[str, str], float] = {}
+        self._max_verified_cache = 2048
+        self._max_subs_per_principal = 50
         self._wakeup = asyncio.Event()
+        self._dispatch_lock = asyncio.Lock()
         self._task: asyncio.Task[None] | None = None
         self._stopped = False
 
@@ -958,8 +1031,8 @@ class MCPEventWebhookManager:
     async def _loop(self) -> None:
         while not self._stopped:
             try:
-                await self.dispatch_due()
                 self._wakeup.clear()
+                await self.dispatch_due()
                 try:
                     await asyncio.wait_for(self._wakeup.wait(), timeout=5.0)
                 except TimeoutError:
@@ -990,6 +1063,16 @@ class MCPEventWebhookManager:
         except HubServiceError as exc:
             raise MCPEventsError(ERR_INVALID_PARAMS, exc.message) from exc
 
+    def _prune_verified_endpoints(self, now: float) -> None:
+        expired = [k for k, ts in self._verified_endpoints.items() if (now - ts) >= 86_400.0]
+        for k in expired:
+            self._verified_endpoints.pop(k, None)
+        if len(self._verified_endpoints) >= self._max_verified_cache:
+            overflow = len(self._verified_endpoints) - self._max_verified_cache + 1
+            oldest = sorted(self._verified_endpoints.items(), key=lambda item: item[1])[:overflow]
+            for k, _ in oldest:
+                self._verified_endpoints.pop(k, None)
+
     async def _verify_endpoint(
         self,
         *,
@@ -999,6 +1082,7 @@ class MCPEventWebhookManager:
         secret: str,
     ) -> float:
         now = time.time()
+        self._prune_verified_endpoints(now)
         cached_at = self._verified_endpoints.get((principal_key, url))
         if cached_at is not None and (now - cached_at) < 86_400.0:
             return cached_at
@@ -1088,6 +1172,19 @@ class MCPEventWebhookManager:
             self._verified_endpoints[(principal_key, url)] = float(existing["verified_at"])
             verified_at = float(existing["verified_at"])
         else:
+            cnt_cur = await db.execute(
+                """
+                SELECT COUNT(*) AS cnt FROM mcp_event_subscriptions
+                WHERE principal_key = ?
+                  AND (refresh_before IS NULL OR refresh_before > ?)
+                """,
+                (principal_key, now),
+            )
+            if int((await cnt_cur.fetchone())["cnt"]) >= self._max_subs_per_principal:
+                raise MCPEventsError(
+                    ERR_RESOURCE_EXHAUSTED,
+                    f"Maximum active webhook subscriptions ({self._max_subs_per_principal}) reached",
+                )
             verified_at = await self._verify_endpoint(
                 principal_key=principal_key,
                 url=url,
@@ -1109,14 +1206,18 @@ class MCPEventWebhookManager:
             include_occurrence_cursor=False,
         )
 
-        # Determine initial cursor watermark
+        # Determine initial cursor watermark (never fast-forward past undelivered events)
         current_gen = await get_db_generation(db)
         if cursor_param is None:
-            start_after_id = int(resolved["after_id"])
+            start_after_id = (
+                int(existing["cursor_after_id"])
+                if is_existing_live
+                else int(resolved["start_after_id"])
+            )
         else:
             _, parsed_after = parse_checkpoint(cursor_param)
             if resolved["truncated"]:
-                start_after_id = int(resolved["after_id"])
+                start_after_id = int(resolved["start_after_id"])
             else:
                 start_after_id = parsed_after
 
@@ -1130,6 +1231,13 @@ class MCPEventWebhookManager:
             last_error = existing["last_error"]
             failed_since_iso = _iso_timestamp(existing["failed_since"]) if existing["failed_since"] else None
 
+            head_cur = await db.execute(
+                "SELECT COALESCE(MAX(id), 0) AS max_id FROM messages WHERE deleted_at IS NULL"
+            )
+            head_id = int((await head_cur.fetchone())["max_id"])
+            has_pending = bool(resolved["events"]) or (head_id > watermark_after_id)
+            next_due = now if has_pending else existing["due_at"]
+
             await db.execute(
                 """
                 UPDATE mcp_event_subscriptions
@@ -1140,6 +1248,8 @@ class MCPEventWebhookManager:
                     refresh_before = ?,
                     active = 1,
                     failures = CASE WHEN active = 0 THEN 0 ELSE failures END,
+                    last_error = CASE WHEN active = 0 THEN NULL ELSE last_error END,
+                    failed_since = CASE WHEN active = 0 THEN NULL ELSE failed_since END,
                     due_at = ?,
                     updated_at = ?
                 WHERE id = ?
@@ -1150,7 +1260,7 @@ class MCPEventWebhookManager:
                     prev_until,
                     watermark_after_id,
                     refresh_before_ts,
-                    now if resolved["events"] else existing["due_at"],
+                    next_due,
                     now,
                     sub_id,
                 ),
@@ -1165,7 +1275,7 @@ class MCPEventWebhookManager:
             if failed_since_iso and not was_active:
                 delivery_status["failedSince"] = failed_since_iso
 
-            if resolved["events"]:
+            if next_due is not None:
                 self._wakeup.set()
 
             return {
@@ -1267,182 +1377,245 @@ class MCPEventWebhookManager:
         return count
 
     async def dispatch_due(self, *, now: float | None = None) -> list[dict[str, Any]]:
-        current = now if now is not None else time.time()
-        results: list[dict[str, Any]] = []
-        async with self._connect_db() as db:
-            # Reclaim expired TTL subscriptions
-            await db.execute(
-                "DELETE FROM mcp_event_subscriptions WHERE refresh_before IS NOT NULL AND refresh_before <= ?",
-                (current,),
-            )
-            await db.commit()
-
-            subs = await db.execute_fetchall(
-                """
-                SELECT * FROM mcp_event_subscriptions
-                WHERE active = 1
-                  AND due_at IS NOT NULL
-                  AND due_at <= ?
-                ORDER BY due_at ASC
-                LIMIT 16
-                """,
-                (current,),
-            )
-            if not subs:
-                return results
-
-            current_gen = await get_db_generation(db)
-            for sub in subs:
-                sub_id = sub["id"]
-                url = sub["callback_url"]
-                secret = sub["secret_encrypted"]
-                secondary_secret = (
-                    sub["prev_secret_encrypted"]
-                    if sub["prev_secret_encrypted"] and sub["prev_secret_until"] and float(sub["prev_secret_until"]) > current
-                    else None
+        async with self._dispatch_lock:
+            current = now if now is not None else time.time()
+            results: list[dict[str, Any]] = []
+            async with self._connect_db() as db:
+                # Reclaim expired TTL subscriptions
+                await db.execute(
+                    "DELETE FROM mcp_event_subscriptions WHERE refresh_before IS NOT NULL AND refresh_before <= ?",
+                    (current,),
                 )
-                arguments = json.loads(sub["arguments_json"] or "{}")
-                pid = sub["participant_id"]
-                role = sub["role"]
+                await db.commit()
 
-                # Re-verify participant authorization at delivery time
-                if pid is not None:
-                    part = await get_participant(db, pid)
-                    if part is None or part.get("removed_at") is not None:
-                        await self._transport(
-                            url,
-                            {
-                                "type": "terminated",
-                                "error": {
-                                    "code": ERR_FORBIDDEN,
-                                    "message": "Forbidden",
-                                    "data": {"reason": "Access revoked"},
+                subs = await db.execute_fetchall(
+                    """
+                    SELECT * FROM mcp_event_subscriptions
+                    WHERE active = 1
+                      AND due_at IS NOT NULL
+                      AND due_at <= ?
+                    ORDER BY due_at ASC
+                    LIMIT 16
+                    """,
+                    (current,),
+                )
+                if not subs:
+                    return results
+
+                current_gen = await get_db_generation(db)
+                for sub in subs:
+                    sub_id = sub["id"]
+                    url = sub["callback_url"]
+                    secret = sub["secret_encrypted"]
+                    secondary_secret = (
+                        sub["prev_secret_encrypted"]
+                        if sub["prev_secret_encrypted"] and sub["prev_secret_until"] and float(sub["prev_secret_until"]) > current
+                        else None
+                    )
+                    arguments = json.loads(sub["arguments_json"] or "{}")
+                    pid = sub["participant_id"]
+                    role = sub["role"]
+
+                    # Re-verify participant authorization at delivery time
+                    if pid is not None:
+                        part = await get_participant(db, pid)
+                        if part is None or part.get("removed_at") is not None:
+                            await self._transport(
+                                url,
+                                {
+                                    "type": "terminated",
+                                    "error": {
+                                        "code": ERR_FORBIDDEN,
+                                        "message": "Forbidden",
+                                        "data": {"reason": "Access revoked"},
+                                    },
                                 },
-                            },
+                                subscription_id=sub_id,
+                                secret=secret,
+                                secondary_secret=secondary_secret,
+                                webhook_id=f"msg_terminated_{secrets.token_urlsafe(12)}",
+                                timeout=self._timeout(),
+                                allow_private=self._allow_private(),
+                            )
+                            await db.execute("DELETE FROM mcp_event_subscriptions WHERE id = ?", (sub_id,))
+                            await db.commit()
+                            results.append({"id": sub_id, "terminated": True, "reason": "Forbidden"})
+                            continue
+
+                    cursor_str = format_checkpoint(current_gen, int(sub["cursor_after_id"]))
+                    batch = await resolve_cursor_and_events(
+                        db,
+                        event_name=sub["event_name"],
+                        arguments=arguments,
+                        effective_pid=pid,
+                        effective_role=role,
+                        cursor=cursor_str,
+                        max_events=25,
+                        include_occurrence_cursor=True,
+                    )
+
+                    if batch["truncated"]:
+                        gap_cursor = batch["start_cursor"] if batch["events"] else batch["cursor"]
+                        gap_status, gap_reason, _ = await self._transport(
+                            url,
+                            {"type": "gap", "cursor": gap_cursor},
                             subscription_id=sub_id,
                             secret=secret,
                             secondary_secret=secondary_secret,
-                            webhook_id=f"msg_terminated_{secrets.token_urlsafe(12)}",
+                            webhook_id=f"msg_gap_{sub_id}_{batch['start_after_id']}",
                             timeout=self._timeout(),
                             allow_private=self._allow_private(),
                         )
-                        await db.execute("DELETE FROM mcp_event_subscriptions WHERE id = ?", (sub_id,))
+                        if gap_status == 410:
+                            await db.execute("DELETE FROM mcp_event_subscriptions WHERE id = ?", (sub_id,))
+                            await db.commit()
+                            results.append({"id": sub_id, "terminated": True, "reason": "http_410"})
+                            continue
+                        if not (200 <= gap_status < 300):
+                            failures = int(sub["failures"] or 0) + 1
+                            failed_since = sub["failed_since"] or current
+                            retry_at = current + backoff_seconds(failures)
+                            await db.execute(
+                                """
+                                UPDATE mcp_event_subscriptions
+                                SET failures = ?,
+                                    due_at = CASE WHEN ? >= ? THEN NULL ELSE ? END,
+                                    active = CASE WHEN ? >= ? THEN 0 ELSE active END,
+                                    last_error = ?,
+                                    failed_since = ?,
+                                    updated_at = ?
+                                WHERE id = ?
+                                """,
+                                (
+                                    failures,
+                                    failures,
+                                    MAX_WEBHOOK_ATTEMPTS,
+                                    retry_at,
+                                    failures,
+                                    MAX_WEBHOOK_ATTEMPTS,
+                                    gap_reason,
+                                    failed_since,
+                                    current,
+                                    sub_id,
+                                ),
+                            )
+                            await db.commit()
+                            results.append({"id": sub_id, "ok": False, "error": gap_reason})
+                            continue
+
+                    if not batch["events"]:
+                        head_cur = await db.execute(
+                            "SELECT COALESCE(MAX(id), 0) AS max_id FROM messages WHERE deleted_at IS NULL"
+                        )
+                        latest_head = int((await head_cur.fetchone())["max_id"])
+                        next_due = current if latest_head > int(batch["after_id"]) else None
+                        await db.execute(
+                            "UPDATE mcp_event_subscriptions SET cursor_after_id = MAX(cursor_after_id, ?), due_at = ? WHERE id = ?",
+                            (batch["after_id"], next_due, sub_id),
+                        )
                         await db.commit()
-                        results.append({"id": sub_id, "terminated": True, "reason": "Forbidden"})
+                        if next_due is not None:
+                            self._wakeup.set()
                         continue
 
-                cursor_str = format_checkpoint(current_gen, int(sub["cursor_after_id"]))
-                batch = await resolve_cursor_and_events(
-                    db,
-                    event_name=sub["event_name"],
-                    arguments=arguments,
-                    effective_pid=pid,
-                    effective_role=role,
-                    cursor=cursor_str,
-                    max_events=25,
-                    include_occurrence_cursor=True,
-                )
+                    all_ok = True
+                    gone = False
+                    last_err_cat: str | None = None
+                    ack_after_id = int(sub["cursor_after_id"])
 
-                if batch["truncated"]:
-                    await self._transport(
-                        url,
-                        {"type": "gap", "cursor": batch["cursor"]},
-                        subscription_id=sub_id,
-                        secret=secret,
-                        secondary_secret=secondary_secret,
-                        webhook_id=f"msg_gap_{secrets.token_urlsafe(12)}",
-                        timeout=self._timeout(),
-                        allow_private=self._allow_private(),
-                    )
-
-                if not batch["events"]:
-                    await db.execute(
-                        "UPDATE mcp_event_subscriptions SET cursor_after_id = ?, due_at = NULL WHERE id = ?",
-                        (batch["after_id"], sub_id),
-                    )
-                    await db.commit()
-                    continue
-
-                all_ok = True
-                last_err_cat: str | None = None
-                ack_after_id = int(sub["cursor_after_id"])
-
-                for occ in batch["events"]:
-                    occ_msg_id = int(occ["data"]["messageId"])
-                    status_code, reason_cat, _ = await self._transport(
-                        url,
-                        occ,
-                        subscription_id=sub_id,
-                        secret=secret,
-                        secondary_secret=secondary_secret,
-                        webhook_id=f"msg_{sub_id}_{occ_msg_id}",
-                        timeout=self._timeout(),
-                        allow_private=self._allow_private(),
-                    )
-                    # 2xx or non-retryable 410 Gone / 413 Payload Too Large advances watermark
-                    if (200 <= status_code < 300) or status_code in {410, 413}:
-                        ack_after_id = max(ack_after_id, occ_msg_id)
-                        results.append({"id": sub_id, "eventId": occ["eventId"], "ok": True})
-                    else:
-                        all_ok = False
-                        last_err_cat = reason_cat
-                        results.append({"id": sub_id, "eventId": occ["eventId"], "ok": False, "error": reason_cat})
-                        break
-
-                if all_ok:
-                    next_due = current if batch["hasMore"] else None
-                    await db.execute(
-                        """
-                        UPDATE mcp_event_subscriptions
-                        SET cursor_after_id = ?,
-                            due_at = ?,
-                            failures = 0,
-                            last_delivery_at = ?,
-                            last_error = NULL,
-                            failed_since = NULL,
-                            updated_at = ?
-                        WHERE id = ?
-                        """,
-                        (
-                            batch["after_id"] if not batch["hasMore"] else ack_after_id,
-                            next_due,
-                            current,
-                            current,
-                            sub_id,
-                        ),
-                    )
-                else:
-                    failures = int(sub["failures"] or 0) + 1
-                    failed_since = sub["failed_since"] or current
-                    if failures >= MAX_WEBHOOK_ATTEMPTS:
-                        await db.execute(
-                            """
-                            UPDATE mcp_event_subscriptions
-                            SET cursor_after_id = ?,
-                                active = 0,
-                                failures = ?,
-                                due_at = NULL,
-                                last_error = ?,
-                                failed_since = ?,
-                                updated_at = ?
-                            WHERE id = ?
-                            """,
-                            (ack_after_id, failures, last_err_cat, failed_since, current, sub_id),
+                    for occ in batch["events"]:
+                        occ_msg_id = int(occ["data"]["messageId"])
+                        status_code, reason_cat, _ = await self._transport(
+                            url,
+                            occ,
+                            subscription_id=sub_id,
+                            secret=secret,
+                            secondary_secret=secondary_secret,
+                            webhook_id=f"msg_{sub_id}_{occ_msg_id}",
+                            timeout=self._timeout(),
+                            allow_private=self._allow_private(),
                         )
-                    else:
-                        retry_at = current + backoff_seconds(failures)
+                        if status_code == 410:
+                            gone = True
+                            results.append({"id": sub_id, "eventId": occ["eventId"], "terminated": True, "reason": "http_410"})
+                            break
+                        # 2xx or non-retryable 413 Payload Too Large advances watermark
+                        if (200 <= status_code < 300) or status_code == 413:
+                            ack_after_id = max(ack_after_id, occ_msg_id)
+                            results.append({"id": sub_id, "eventId": occ["eventId"], "ok": True})
+                        else:
+                            all_ok = False
+                            last_err_cat = reason_cat
+                            results.append({"id": sub_id, "eventId": occ["eventId"], "ok": False, "error": reason_cat})
+                            break
+
+                    if gone:
+                        await db.execute("DELETE FROM mcp_event_subscriptions WHERE id = ?", (sub_id,))
+                        await db.commit()
+                        continue
+
+                    if all_ok:
+                        final_cursor = batch["after_id"] if not batch["hasMore"] else ack_after_id
+                        head_cur = await db.execute(
+                            "SELECT COALESCE(MAX(id), 0) AS max_id FROM messages WHERE deleted_at IS NULL"
+                        )
+                        latest_head = int((await head_cur.fetchone())["max_id"])
+                        more_pending = batch["hasMore"] or (latest_head > int(final_cursor))
+                        next_due = current if more_pending else None
                         await db.execute(
                             """
                             UPDATE mcp_event_subscriptions
-                            SET cursor_after_id = ?,
-                                failures = ?,
+                            SET cursor_after_id = MAX(cursor_after_id, ?),
                                 due_at = ?,
-                                last_error = ?,
-                                failed_since = ?,
+                                failures = 0,
+                                last_delivery_at = ?,
+                                last_error = NULL,
+                                failed_since = NULL,
                                 updated_at = ?
                             WHERE id = ?
                             """,
-                            (ack_after_id, failures, retry_at, last_err_cat, failed_since, current, sub_id),
+                            (
+                                final_cursor,
+                                next_due,
+                                current,
+                                current,
+                                sub_id,
+                            ),
                         )
-                await db.commit()
-        return results
+                        if next_due is not None:
+                            self._wakeup.set()
+                    else:
+                        failures = int(sub["failures"] or 0) + 1
+                        failed_since = sub["failed_since"] or current
+                        if failures >= MAX_WEBHOOK_ATTEMPTS:
+                            await db.execute(
+                                """
+                                UPDATE mcp_event_subscriptions
+                                SET cursor_after_id = MAX(cursor_after_id, ?),
+                                    active = 0,
+                                    failures = ?,
+                                    due_at = NULL,
+                                    last_error = ?,
+                                    failed_since = ?,
+                                    updated_at = ?
+                                WHERE id = ?
+                                """,
+                                (ack_after_id, failures, last_err_cat, failed_since, current, sub_id),
+                            )
+                        else:
+                            retry_at = current + backoff_seconds(failures)
+                            await db.execute(
+                                """
+                                UPDATE mcp_event_subscriptions
+                                SET cursor_after_id = MAX(cursor_after_id, ?),
+                                    failures = ?,
+                                    due_at = ?,
+                                    last_error = ?,
+                                    failed_since = ?,
+                                    updated_at = ?
+                                WHERE id = ?
+                                """,
+                                (ack_after_id, failures, retry_at, last_err_cat, failed_since, current, sub_id),
+                            )
+                    await db.commit()
+            return results

@@ -6,6 +6,7 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import http.client
 import ipaddress
 import json
 import logging
@@ -13,6 +14,7 @@ import os
 import secrets
 import shlex
 import socket
+import ssl
 import time
 import urllib.error
 import urllib.parse
@@ -21,7 +23,7 @@ import uuid
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from .service import HubServiceError, compute_is_waking, get_participant, normalize_role_value
+from .service import HubServiceError, get_participant
 
 logger = logging.getLogger("bridge.wakes")
 
@@ -34,14 +36,50 @@ CADENCE_SECONDS: dict[str, float] = {
 
 VALID_WAKE_KINDS = frozenset({"webhook", "claude_routine", "local_command"})
 
+_SAFE_SUBPROCESS_ENV_KEYS = (
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "LANG",
+    "LC_ALL",
+    "TZ",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "SHELL",
+    "SYSTEMROOT",
+    "COMSPEC",
+)
 
-def _validate_wake_url(url: str, *, allow_private: bool) -> str:
+
+def _is_ip_public(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return bool(ip.is_global and not ip.is_multicast)
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(
+            req.full_url, code, f"Redirect blocked ({code})", headers, fp
+        )
+
+
+def _validate_wake_url(url: str, *, allow_private: bool, require_dns: bool = False) -> str:
     parsed = urllib.parse.urlparse(url.strip())
     if parsed.scheme not in {"http", "https"} or not parsed.hostname:
         raise HubServiceError("E_WAKE_INVALID_URL", "Wake URL must be an http(s) URL with a hostname", status_code=422)
-    host = parsed.hostname.lower()
+    host = parsed.hostname.lower().rstrip(".")
+    if not host:
+        raise HubServiceError("E_WAKE_INVALID_URL", "Wake URL must include a valid hostname", status_code=422)
     if not allow_private:
-        if host in {"localhost", "127.0.0.1", "::1"} or host.endswith(".local"):
+        if (
+            host in {"localhost", "127.0.0.1", "::1", "0.0.0.0"}
+            or host.endswith(".local")
+            or host.endswith(".localhost")
+            or host.endswith(".internal")
+        ):
             raise HubServiceError(
                 "E_WAKE_PRIVATE_URL_BLOCKED",
                 "Private or loopback wake URLs require WAKE_ALLOW_PRIVATE_URLS=1",
@@ -49,26 +87,36 @@ def _validate_wake_url(url: str, *, allow_private: bool) -> str:
             )
         try:
             ip = ipaddress.ip_address(host)
-            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+            if not _is_ip_public(ip):
                 raise HubServiceError(
                     "E_WAKE_PRIVATE_URL_BLOCKED",
-                    "Private IP wake URLs require WAKE_ALLOW_PRIVATE_URLS=1",
+                    "Private or non-global IP wake URLs require WAKE_ALLOW_PRIVATE_URLS=1",
                     status_code=422,
                 )
         except ValueError:
             try:
-                infos = socket.getaddrinfo(host, None)
+                infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
+                if not infos and require_dns:
+                    raise HubServiceError(
+                        "E_WAKE_DNS_FAILED",
+                        "Wake hostname resolved to no addresses",
+                        status_code=422,
+                    )
                 for info in infos:
                     ip = ipaddress.ip_address(info[4][0])
-                    if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
+                    if not _is_ip_public(ip):
                         raise HubServiceError(
                             "E_WAKE_PRIVATE_URL_BLOCKED",
-                            "Resolved private IP wake URL requires WAKE_ALLOW_PRIVATE_URLS=1",
+                            "Resolved private or non-global IP wake URL requires WAKE_ALLOW_PRIVATE_URLS=1",
                             status_code=422,
                         )
-            except socket.gaierror:
-                # Hostname may only be resolvable from the target runtime; allow DNS deferral unless obviously private.
-                pass
+            except socket.gaierror as exc:
+                if require_dns:
+                    raise HubServiceError(
+                        "E_WAKE_DNS_FAILED",
+                        "Wake hostname could not be resolved",
+                        status_code=422,
+                    ) from exc
     return parsed.geturl()
 
 
@@ -146,44 +194,89 @@ def build_standard_webhook_headers(
     }
 
 
-def _http_post_sync(url: str, payload: dict[str, Any], secret: str | None, timeout: float) -> tuple[int, str]:
+def _http_post_sync(
+    url: str,
+    payload: dict[str, Any],
+    secret: str | None,
+    timeout: float,
+    *,
+    allow_private: bool = False,
+) -> tuple[int, str]:
+    try:
+        safe_url = _validate_wake_url(url, allow_private=allow_private, require_dns=not allow_private)
+    except HubServiceError as exc:
+        return 0, exc.code.lower()
+
     body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
     headers = {
         "Content-Type": "application/json",
         "User-Agent": "ForgeLoopBridge/4.0",
     }
     if secret:
-        headers["Authorization"] = f"Bearer {secret}"
-        headers["X-Bridge-Wake-Secret"] = secret
         headers.update(build_standard_webhook_headers(body, secret))
-    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+        if not secret.startswith("whsec_"):
+            headers["Authorization"] = f"Bearer {secret}"
+            headers["X-Bridge-Wake-Secret"] = secret
+    req = urllib.request.Request(safe_url, data=body, headers=headers, method="POST")
+    handlers: list[Any] = [_NoRedirectHandler()]
+    if not allow_private:
+        handlers.append(urllib.request.ProxyHandler({}))
+    opener = urllib.request.build_opener(*handlers)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with opener.open(req, timeout=timeout) as resp:
             return int(resp.status), "ok"
     except urllib.error.HTTPError as exc:
-        return int(exc.code), f"http_{exc.code}"
+        code = int(exc.code)
+        try:
+            exc.close()
+        except Exception:
+            pass
+        if 300 <= code < 400:
+            return code, f"redirect_blocked_{code}"
+        return code, f"http_{code}"
     except urllib.error.URLError as exc:
         return 0, f"connection:{type(exc.reason).__name__}"
     except TimeoutError:
         return 0, "timeout"
+    except (http.client.HTTPException, ssl.SSLError, OSError) as exc:
+        return 0, f"connection:{type(exc).__name__}"
 
 
-async def _default_http_sender(url: str, payload: dict[str, Any], secret: str | None, timeout: float) -> tuple[bool, str]:
-    status, reason = await asyncio.to_thread(_http_post_sync, url, payload, secret, timeout)
+async def _default_http_sender(
+    url: str,
+    payload: dict[str, Any],
+    secret: str | None,
+    timeout: float,
+    *,
+    allow_private: bool = False,
+) -> tuple[bool, str]:
+    status, reason = await asyncio.to_thread(
+        _http_post_sync,
+        url,
+        payload,
+        secret,
+        timeout,
+        allow_private=allow_private,
+    )
     return (200 <= status < 300), reason
 
 
 async def _default_command_runner(command: list[str], payload: dict[str, Any], timeout: float) -> tuple[bool, str]:
-    env = os.environ.copy()
+    if not command:
+        return False, "empty_command"
+    env = {k: os.environ[k] for k in _SAFE_SUBPROCESS_ENV_KEYS if k in os.environ}
     env["BRIDGE_WAKE_PAYLOAD"] = json.dumps(payload)
-    proc = await asyncio.create_subprocess_exec(
-        *command,
-        stdout=asyncio.subprocess.DEVNULL,
-        stderr=asyncio.subprocess.PIPE,
-        env=env,
-    )
     try:
-        _, _stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        proc = await asyncio.create_subprocess_exec(
+            *command,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+            env=env,
+        )
+    except OSError as exc:
+        return False, f"exec_error:{type(exc).__name__}"
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=timeout)
     except TimeoutError:
         proc.kill()
         await proc.wait()
@@ -219,6 +312,7 @@ class WakeScheduler:
         self._http_sender: HttpSender = http_sender or _default_http_sender
         self._command_runner: CommandRunner = command_runner or _default_command_runner
         self._wakeup = asyncio.Event()
+        self._dispatch_lock = asyncio.Lock()
         self._task: asyncio.Task[None] | None = None
         self._stopped = False
 
@@ -253,9 +347,9 @@ class WakeScheduler:
     async def _loop(self) -> None:
         while not self._stopped:
             try:
+                self._wakeup.clear()
                 await self.dispatch_due()
                 next_due = await self._next_due_delay()
-                self._wakeup.clear()
                 if next_due is None:
                     await self._wakeup.wait()
                 else:
@@ -319,7 +413,9 @@ class WakeScheduler:
         if clean_kind in {"webhook", "claude_routine"}:
             if not url:
                 raise HubServiceError("E_WAKE_URL_REQUIRED", "url is required for webhook/claude_routine wakes", status_code=422)
-            validated_url = _validate_wake_url(url, allow_private=self._allow_private())
+            validated_url = await asyncio.to_thread(
+                _validate_wake_url, url, allow_private=self._allow_private()
+            )
         else:
             if not self._allow_local():
                 raise HubServiceError(
@@ -328,13 +424,21 @@ class WakeScheduler:
                     status_code=403,
                 )
             if isinstance(command, str):
-                cmd_list = shlex.split(command)
+                try:
+                    cmd_list = shlex.split(command)
+                except ValueError as exc:
+                    raise HubServiceError(
+                        "E_WAKE_INVALID_COMMAND",
+                        f"Invalid command syntax: {exc}",
+                        status_code=422,
+                    ) from exc
             elif isinstance(command, list):
                 cmd_list = [str(item) for item in command if str(item)]
             if not cmd_list:
                 raise HubServiceError("E_WAKE_COMMAND_REQUIRED", "command must be a non-empty argv list", status_code=422)
 
-        secret_hint = secret[-4:] if secret else None
+        secret_hint = secret[-4:] if (secret and len(secret) >= 8) else None
+        raw_channels = ["general"] if channel_ids is None else channel_ids
         wake_id = str(uuid.uuid4())
         now = time.time()
         await db.execute(
@@ -353,7 +457,7 @@ class WakeScheduler:
                 json.dumps(cmd_list) if cmd_list is not None else None,
                 secret,
                 secret_hint,
-                json.dumps(list(dict.fromkeys(channel_ids or ["general"]))),
+                json.dumps(list(dict.fromkeys(raw_channels))),
                 direct_chats,
                 max(0.0, float(min_interval_seconds)),
                 max(0.0, float(debounce_seconds)),
@@ -426,17 +530,16 @@ class WakeScheduler:
                 matches = True
             else:
                 is_mentioned = pid in mentions_ids
-                is_waking_msg = compute_is_waking(
-                    msg_row,
-                    recipient_participant_id=pid,
-                    recipient_role=normalize_role_value(target["participant_role"]),
-                    conv_kind=conv_kind,
-                    dm_low_id=dm_low_id,
-                    dm_high_id=dm_high_id,
-                )
-                matches = is_mentioned or (conv_id in watched_channels) or is_waking_msg
+                matches = is_mentioned or (conv_id in watched_channels)
 
             if not matches:
+                continue
+
+            existing_due = target["due_at"]
+            in_backoff = (int(target["failures"]) > 0 or target["last_error"] == "budget") and (
+                existing_due is not None and float(existing_due) > current
+            )
+            if in_backoff:
                 continue
 
             if is_urgent and int(target["failures"]) == 0 and target["last_error"] != "budget":
@@ -447,7 +550,6 @@ class WakeScheduler:
                 last_sent = float(target["last_sent_at"] or 0.0)
                 candidate_due = max(current + float(target["debounce_seconds"]), last_sent + effective_gap)
 
-            existing_due = target["due_at"]
             next_due = candidate_due if existing_due is None else min(float(existing_due), candidate_due)
             await db.execute(
                 "UPDATE wake_targets SET due_at = ? WHERE id = ?",
@@ -496,123 +598,150 @@ class WakeScheduler:
         now: float | None = None,
         force_target_id: str | None = None,
     ) -> list[dict[str, Any]]:
-        current = now if now is not None else time.time()
-        results: list[dict[str, Any]] = []
-        async with self._connect_db() as db:
-            if force_target_id is not None:
-                targets = await db.execute_fetchall(
-                    """
-                    SELECT w.*, p.name AS participant_name
-                    FROM wake_targets w
-                    JOIN participants p ON p.id = w.participant_id
-                    WHERE w.id = ? AND p.removed_at IS NULL
-                    """,
-                    (force_target_id,),
-                )
-            else:
-                targets = await db.execute_fetchall(
-                    """
-                    SELECT w.*, p.name AS participant_name
-                    FROM wake_targets w
-                    JOIN participants p ON p.id = w.participant_id
-                    WHERE w.disabled_at IS NULL
-                      AND p.removed_at IS NULL
-                      AND w.due_at IS NOT NULL
-                      AND w.due_at <= ?
-                    ORDER BY w.due_at ASC
-                    LIMIT 16
-                    """,
-                    (current,),
-                )
+        async with self._dispatch_lock:
+            current = now if now is not None else time.time()
+            results: list[dict[str, Any]] = []
+            ready_items: list[tuple[dict[str, Any], dict[str, Any], int]] = []
 
-            cur = await db.execute(
-                "SELECT COALESCE(MAX(id), 0) AS max_id FROM messages WHERE deleted_at IS NULL"
-            )
-            latest_msg_id = int((await cur.fetchone())["max_id"])
-
-            for target in targets:
-                pid = target["participant_id"]
-                if force_target_id is None and not await self._within_budget(db, pid, current):
-                    next_hour = (int(current // 3600) + 1) * 3600.0
-                    await db.execute(
-                        "UPDATE wake_targets SET due_at = ?, last_error = 'budget', last_attempt_at = ? WHERE id = ?",
-                        (next_hour, current, target["id"]),
-                    )
-                    results.append({"id": target["id"], "ok": False, "error": "budget"})
-                    continue
-
-                payload = {
-                    "event": "bridge.wake",
-                    "wake_id": target["id"],
-                    "participant_id": pid,
-                    "participant_name": target["participant_name"],
-                    "latest_message_id": latest_msg_id,
-                    "delivered_through": int(target["delivered_through"] or 0),
-                    "test": force_target_id is not None,
-                    "timestamp": current,
-                }
-                await self._record_budget_send(db, pid, current)
-
-                if target["kind"] in {"webhook", "claude_routine"}:
-                    ok, reason = await self._http_sender(
-                        target["url"],
-                        payload,
-                        target["secret_encrypted"],
-                        self._timeout(),
-                    )
-                else:
-                    if not self._allow_local():
-                        ok, reason = False, "local_commands_disabled"
-                    else:
-                        cmd = json.loads(target["command_json"] or "[]")
-                        ok, reason = await self._command_runner(cmd, payload, self._timeout())
-
-                if ok:
-                    await db.execute(
+            async with self._connect_db() as db:
+                if force_target_id is not None:
+                    targets = await db.execute_fetchall(
                         """
-                        UPDATE wake_targets
-                        SET due_at = NULL,
-                            delivered_through = ?,
-                            failures = 0,
-                            last_attempt_at = ?,
-                            last_sent_at = ?,
-                            last_error = NULL
-                        WHERE id = ?
+                        SELECT w.*, p.name AS participant_name
+                        FROM wake_targets w
+                        JOIN participants p ON p.id = w.participant_id
+                        WHERE w.id = ? AND p.removed_at IS NULL
                         """,
-                        (latest_msg_id, current, current, target["id"]),
+                        (force_target_id,),
                     )
-                    results.append({"id": target["id"], "ok": True, "reason": reason})
                 else:
-                    failures = int(target["failures"] or 0) + 1
-                    max_attempts = int(target["max_attempts"] or 5)
-                    if failures >= max_attempts:
-                        await db.execute(
-                            """
-                            UPDATE wake_targets
-                            SET due_at = NULL,
-                                failures = ?,
-                                last_attempt_at = ?,
-                                last_error = ?,
-                                disabled_at = ?,
-                                disabled_reason = ?
-                            WHERE id = ?
-                            """,
-                            (failures, current, reason[:64], current, f"max_attempts:{reason}"[:64], target["id"]),
-                        )
-                    else:
-                        retry_at = current + backoff_seconds(failures)
-                        await db.execute(
-                            """
-                            UPDATE wake_targets
-                            SET due_at = ?,
-                                failures = ?,
-                                last_attempt_at = ?,
-                                last_error = ?
-                            WHERE id = ?
-                            """,
-                            (retry_at, failures, current, reason[:64], target["id"]),
-                        )
-                    results.append({"id": target["id"], "ok": False, "error": reason, "failures": failures})
+                    targets = await db.execute_fetchall(
+                        """
+                        SELECT w.*, p.name AS participant_name
+                        FROM wake_targets w
+                        JOIN participants p ON p.id = w.participant_id
+                        WHERE w.disabled_at IS NULL
+                          AND p.removed_at IS NULL
+                          AND w.due_at IS NOT NULL
+                          AND w.due_at <= ?
+                        ORDER BY w.due_at ASC
+                        LIMIT 16
+                        """,
+                        (current,),
+                    )
 
-            await db.commit()
-        return results
+                cur = await db.execute(
+                    "SELECT COALESCE(MAX(id), 0) AS max_id FROM messages WHERE deleted_at IS NULL"
+                )
+                latest_msg_id = int((await cur.fetchone())["max_id"])
+
+                for target_row in targets:
+                    target = dict(target_row)
+                    pid = target["participant_id"]
+                    if force_target_id is None and not await self._within_budget(db, pid, current):
+                        next_hour = (int(current // 3600) + 1) * 3600.0
+                        await db.execute(
+                            "UPDATE wake_targets SET due_at = ?, last_error = 'budget', last_attempt_at = ? WHERE id = ?",
+                            (next_hour, current, target["id"]),
+                        )
+                        results.append({"id": target["id"], "ok": False, "error": "budget"})
+                        continue
+
+                    payload = {
+                        "event": "bridge.wake",
+                        "wake_id": target["id"],
+                        "participant_id": pid,
+                        "participant_name": target["participant_name"],
+                        "latest_message_id": latest_msg_id,
+                        "delivered_through": int(target["delivered_through"] or 0),
+                        "test": force_target_id is not None,
+                        "timestamp": current,
+                    }
+                    await self._record_budget_send(db, pid, current)
+                    ready_items.append((target, payload, latest_msg_id))
+                await db.commit()
+
+            # Execute outbound HTTP / subprocess I/O outside any SQLite transaction
+            outcomes: list[tuple[dict[str, Any], int, bool, str]] = []
+            for target, payload, msg_id_snapshot in ready_items:
+                try:
+                    if target["kind"] in {"webhook", "claude_routine"}:
+                        if self._http_sender is _default_http_sender:
+                            ok, reason = await _default_http_sender(
+                                target["url"],
+                                payload,
+                                target["secret_encrypted"],
+                                self._timeout(),
+                                allow_private=self._allow_private(),
+                            )
+                        else:
+                            ok, reason = await self._http_sender(
+                                target["url"],
+                                payload,
+                                target["secret_encrypted"],
+                                self._timeout(),
+                            )
+                    else:
+                        if not self._allow_local():
+                            ok, reason = False, "local_commands_disabled"
+                        else:
+                            cmd = json.loads(target["command_json"] or "[]")
+                            ok, reason = await self._command_runner(cmd, payload, self._timeout())
+                except Exception as exc:
+                    ok, reason = False, f"error:{type(exc).__name__}"
+                outcomes.append((target, msg_id_snapshot, ok, reason))
+
+            if outcomes:
+                async with self._connect_db() as db:
+                    for target, msg_id_snapshot, ok, reason in outcomes:
+                        if ok:
+                            await db.execute(
+                                """
+                                UPDATE wake_targets
+                                SET due_at = CASE
+                                        WHEN due_at IS NOT NULL AND due_at <= ? THEN NULL
+                                        ELSE due_at
+                                    END,
+                                    delivered_through = MAX(delivered_through, ?),
+                                    failures = 0,
+                                    last_attempt_at = ?,
+                                    last_sent_at = ?,
+                                    last_error = NULL
+                                WHERE id = ?
+                                """,
+                                (current, msg_id_snapshot, current, current, target["id"]),
+                            )
+                            results.append({"id": target["id"], "ok": True, "reason": reason})
+                        else:
+                            failures = int(target["failures"] or 0) + 1
+                            max_attempts = int(target["max_attempts"] or 5)
+                            if failures >= max_attempts:
+                                await db.execute(
+                                    """
+                                    UPDATE wake_targets
+                                    SET due_at = NULL,
+                                        failures = ?,
+                                        last_attempt_at = ?,
+                                        last_error = ?,
+                                        disabled_at = ?,
+                                        disabled_reason = ?
+                                    WHERE id = ?
+                                    """,
+                                    (failures, current, reason[:64], current, f"max_attempts:{reason}"[:64], target["id"]),
+                                )
+                            else:
+                                retry_at = current + backoff_seconds(failures)
+                                await db.execute(
+                                    """
+                                    UPDATE wake_targets
+                                    SET due_at = ?,
+                                        failures = ?,
+                                        last_attempt_at = ?,
+                                        last_error = ?
+                                    WHERE id = ?
+                                    """,
+                                    (retry_at, failures, current, reason[:64], target["id"]),
+                                )
+                            results.append({"id": target["id"], "ok": False, "error": reason, "failures": failures})
+                    await db.commit()
+            return results

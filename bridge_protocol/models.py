@@ -8,11 +8,25 @@ from __future__ import annotations
 
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
+
+_MULTILINE_PROSE_FIELDS = frozenset(
+    {"goal", "summary", "question", "rationale", "description"}
+)
+
+
+def _has_forbidden_control_char(value: str, *, allow_multiline: bool = False) -> bool:
+    for char in value:
+        code = ord(char)
+        if code == 127:
+            return True
+        if code < 32 and not (allow_multiline and char in ("\n", "\r", "\t")):
+            return True
+    return False
 
 
 def _validate_printable_string_list(values: list[str]) -> list[str]:
-    if any(any(ord(char) < 32 or ord(char) == 127 for char in value) for value in values):
+    if any(_has_forbidden_control_char(value, allow_multiline=True) for value in values):
         raise ValueError("typed string values must contain printable characters only")
     return values
 
@@ -29,8 +43,9 @@ class BridgeModel(BaseModel):
 
     @field_validator("*", mode="after")
     @classmethod
-    def reject_control_characters(cls, value: Any) -> Any:
-        if isinstance(value, str) and any(ord(char) < 32 or ord(char) == 127 for char in value):
+    def reject_control_characters(cls, value: Any, info: ValidationInfo) -> Any:
+        allow_multiline = info.field_name in _MULTILINE_PROSE_FIELDS
+        if isinstance(value, str) and _has_forbidden_control_char(value, allow_multiline=allow_multiline):
             raise ValueError("typed string values must contain printable characters only")
         return value
 

@@ -1,18 +1,29 @@
 #!/usr/bin/env node
 import fs from "node:fs";
-import { handleHookEvent, saveState, statePathFor } from "./core.mjs";
+import { handleHookEvent, resolveSignalUrl, saveState, statePathFor } from "./core.mjs";
 
 function parseArgs(argv) {
-  const out = { host: "claude", saveUrl: null, saveSecret: null, sessionId: "default" };
+  const out = {
+    host: "claude",
+    saveUrl: null,
+    saveSecret: null,
+    sessionId: null,
+    saveRequested: false,
+  };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "--host" && argv[i + 1]) {
       out.host = argv[++i].toLowerCase();
     } else if (arg === "--session" && argv[i + 1]) {
       out.sessionId = argv[++i];
-    } else if (arg === "--save" && argv[i + 1] && argv[i + 2]) {
-      out.saveUrl = argv[++i];
-      out.saveSecret = argv[++i];
+    } else if (arg === "--save") {
+      out.saveRequested = true;
+      if (argv[i + 1] && !argv[i + 1].startsWith("--")) {
+        out.saveUrl = argv[++i];
+      }
+      if (argv[i + 1] && !argv[i + 1].startsWith("--")) {
+        out.saveSecret = argv[++i];
+      }
     }
   }
   return out;
@@ -42,10 +53,13 @@ function formatHostReply(host, eventName, reply) {
   }
 
   if (reply.context) {
+    if (host === "cursor") {
+      return { additional_context: reply.context };
+    }
     if (host === "gemini") {
       return {
         hookSpecificOutput: {
-          hookEventName: eventName || "PostToolUse",
+          hookEventName: eventName || "AfterTool",
           additionalContext: reply.context,
         },
       };
@@ -62,12 +76,20 @@ function formatHostReply(host, eventName, reply) {
 
 async function main() {
   const args = parseArgs(process.argv.slice(2));
-  if (args.saveUrl && args.saveSecret) {
-    const stateFile = statePathFor(args.sessionId);
+  if (args.saveRequested) {
+    const baseUrl = process.env.BRIDGE_URL || "http://localhost:8000";
+    const secret = args.saveSecret || process.env.BRIDGE_SIGNAL_SECRET || "";
+    if (!args.saveUrl || !secret || !resolveSignalUrl(args.saveUrl, baseUrl)) {
+      process.stderr.write(
+        "Usage: bridge-hook.mjs --save <signal_url> [<secret>] (or set BRIDGE_SIGNAL_SECRET)\n"
+      );
+      process.exit(1);
+    }
+    const stateFile = statePathFor(args.sessionId || "default");
     saveState(stateFile, {
       url: args.saveUrl,
-      secret: args.saveSecret,
-      baseUrl: process.env.BRIDGE_URL || "http://localhost:8000",
+      secret,
+      baseUrl,
       continuations: 0,
       backoffUntil: 0,
     });
@@ -86,7 +108,8 @@ async function main() {
   }
 
   const eventName = event.hookEventName || event.hook_event_name || "";
-  const reply = await handleHookEvent(event);
+  const deps = args.sessionId ? { sessionId: args.sessionId } : {};
+  const reply = await handleHookEvent(event, deps);
   const formatted = formatHostReply(args.host, eventName, reply);
   if (formatted) {
     process.stdout.write(JSON.stringify(formatted) + "\n");
